@@ -1934,6 +1934,35 @@ async function ensureColumnExists(db: mysql.Pool, tableName: string, columnName:
   }
 }
 
+/**
+ * Strict migration helper for SEC-011 order columns.
+ * Unlike the legacy helper, SQL errors are deliberately propagated.
+ */
+async function ensureSec011OrderColumnExists(
+  db: mysql.Pool,
+  columnName: "packagingType" | "warehouseDiscrepancy" | "securityDetained" | "recentlyEditedNotice"
+) {
+  const definitions = {
+    packagingType: "VARCHAR(50) NULL",
+    warehouseDiscrepancy: "LONGTEXT NULL",
+    securityDetained: "LONGTEXT NULL",
+    recentlyEditedNotice: "TEXT NULL"
+  } as const;
+
+  const [columns] = await db.query(
+    "SHOW COLUMNS FROM orders LIKE ?",
+    [columnName]
+  );
+
+  if ((columns as any[]).length === 0) {
+    console.log(`🔧 [SEC-011 Migration] Adding orders.${columnName}...`);
+    await db.query(
+      `ALTER TABLE orders ADD COLUMN ${columnName} ${definitions[columnName]}`
+    );
+    console.log(`✅ [SEC-011 Migration] Added orders.${columnName}.`);
+  }
+}
+
 async function ensureIndexExists(db: mysql.Pool, tableName: string, indexName: string, columnsSql: string) {
   try {
     const [indexes] = await db.query(`SHOW INDEX FROM ${tableName} WHERE Key_name = ?`, [indexName]);
@@ -1951,7 +1980,7 @@ async function ensureIndexExists(db: mysql.Pool, tableName: string, indexName: s
  * Utility to test database readiness and create tables if they do not exist.
  * This is perfect for initial bootstrapping on Ubuntu.
  */
-export async function bootstrapDatabase() {
+export async function bootstrapDatabase(options: { skipSeed?: boolean } = {}) {
   let connectivityVerified = false;
   try {
     const db = pool || ensurePoolInitialized();
@@ -2195,6 +2224,12 @@ export async function bootstrapDatabase() {
     await ensureColumnExists(db, "orders", "weighbridgeNet", "INT NULL");
     await ensureColumnExists(db, "orders", "securitySealNumber", "VARCHAR(100) NULL");
 
+    // SEC-011 columns: strict migration so SQL errors propagate to bootstrap.
+    await ensureSec011OrderColumnExists(db, "packagingType");
+    await ensureSec011OrderColumnExists(db, "warehouseDiscrepancy");
+    await ensureSec011OrderColumnExists(db, "securityDetained");
+    await ensureSec011OrderColumnExists(db, "recentlyEditedNotice");
+
     // products primaryUnit, secondaryUnit, conversionRatio, defaultQuantity, imageUrl
     await ensureColumnExists(db, "products", "primaryUnit", "VARCHAR(50) NULL");
     await ensureColumnExists(db, "products", "secondaryUnit", "VARCHAR(50) NULL");
@@ -2228,7 +2263,9 @@ export async function bootstrapDatabase() {
     console.log("✅ [Bootstrap] MariaDB tables checked and synchronized successfully!");
 
     // Seed tables if empty (Development & Test only! Strictly disabled in production)
-    if (!isProductionEnvironment()) {
+    if (options.skipSeed === true) {
+      console.log("🧪 [Bootstrap] Database seeding skipped by explicit test option.");
+    } else if (!isProductionEnvironment()) {
       await seedDatabaseIfEmpty(db);
     } else {
       console.log("🔒 [Bootstrap] Production mode detected: Automatic database seeding is strictly DISABLED.");

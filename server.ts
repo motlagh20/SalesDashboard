@@ -273,6 +273,564 @@ function formatAndSanitizeOrder(o: any, statusHistory: any[], user?: Express.Req
   return sanitizeOrderForRole(formatted, user);
 }
 
+export interface CompactOrderItem {
+  id: string;
+  q: number;
+  p?: number;
+}
+
+function parsePositiveIntegerQuantity(val: any, fieldName: string): number {
+  if (typeof val === "boolean" || (typeof val === "object" && val !== null)) {
+    throw ApiError.badRequest(`مقدار فیلد ${fieldName} باید عدد صحیح مثبت باشد.`);
+  }
+  const parsed = validateNumber(val, fieldName, { min: 1, integer: true, required: true });
+  if (!Number.isSafeInteger(parsed)) {
+    throw ApiError.badRequest(`مقدار فیلد ${fieldName} خارج از محدوده عدد صحیح امن (Safe Integer) است.`);
+  }
+  return parsed;
+}
+
+function sumItemQuantitiesSafe(items: CompactOrderItem[]): number {
+  let total = 0;
+  for (const item of items) {
+    if (!Number.isSafeInteger(item.q) || item.q < 1) {
+      throw ApiError.badRequest("تعداد قلم سفارش باید عدد صحیح مثبت و امن (Safe Integer) باشد.");
+    }
+    if (total > Number.MAX_SAFE_INTEGER - item.q) {
+      throw ApiError.badRequest("مجموع تعداد یا متراژ اقلام سفارش از محدوده مجاز عددی (Safe Integer) بیشتر است.");
+    }
+    total += item.q;
+  }
+  if (!Number.isSafeInteger(total) || total < 1) {
+    throw ApiError.badRequest("مجموع تعداد یا متراژ اقلام سفارش نامعتبر است.");
+  }
+  return total;
+}
+
+/**
+ * Strictly parses and validates an itemsJson payload.
+ * Returns null if the JSON/shape is malformed, empty, or ANY item has an invalid
+ * productId, invalid/fractional/zero/negative/non-finite/non-Safe-Integer quantity,
+ * overflowing sum, or invalid price.
+ * Normalizes Persian/Arabic digits via validateNumber without altering server/validation.ts.
+ */
+export function parseAndValidateOrderItems(itemsInput: any): CompactOrderItem[] | null {
+  if (itemsInput === null || itemsInput === undefined) return null;
+
+  let itemsArray: any[] = [];
+  if (typeof itemsInput === 'string') {
+    const trimmed = itemsInput.trim();
+    if (!trimmed || (!trimmed.startsWith('[') && !trimmed.startsWith('{'))) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        itemsArray = parsed;
+      } else if (parsed && typeof parsed === 'object') {
+        itemsArray = [parsed];
+      } else {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  } else if (Array.isArray(itemsInput)) {
+    itemsArray = itemsInput;
+  } else if (typeof itemsInput === 'object') {
+    itemsArray = [itemsInput];
+  } else {
+    return null;
+  }
+
+  if (!Array.isArray(itemsArray) || itemsArray.length === 0 || itemsArray.length > 500) {
+    return null;
+  }
+
+  const compact: CompactOrderItem[] = [];
+  for (const item of itemsArray) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return null;
+    }
+
+    const rawPid = item.productId ?? item.id ?? item.prodId;
+    if (typeof rawPid !== 'string') {
+      return null;
+    }
+    const pid = rawPid.replace(/\0/g, '').replace(/[\x01-\x1F\x7F]/g, '').trim();
+    if (!pid || pid.length > 50) {
+      return null;
+    }
+
+    const rawQty = item.quantity ?? item.q;
+    let qty: number;
+    try {
+      qty = parsePositiveIntegerQuantity(rawQty, "تعداد قلم سفارش");
+    } catch {
+      return null;
+    }
+
+    const rawPrice = item.pricePerUnit ?? item.p;
+    const entry: CompactOrderItem = { id: pid, q: qty };
+    if (rawPrice !== undefined && rawPrice !== null && !(typeof rawPrice === 'string' && rawPrice.trim() === '')) {
+      if (typeof rawPrice === 'boolean' || (typeof rawPrice !== 'number' && typeof rawPrice !== 'string')) {
+        return null;
+      }
+      try {
+        entry.p = validateNumber(rawPrice, "قیمت قلم سفارش", { min: 0, required: true });
+      } catch {
+        return null;
+      }
+    }
+
+    compact.push(entry);
+  }
+
+  if (compact.length === 0) return null;
+  try {
+    sumItemQuantitiesSafe(compact);
+  } catch {
+    return null;
+  }
+  return compact;
+}
+
+/**
+ * Helper to compact itemsJson before storing to database.
+ * Preserves the existing compact storage format: [{"id":"...","q":...,"p":...}]
+ */
+export function compactItemsJson(itemsInput: any): string | null {
+  const validated = parseAndValidateOrderItems(itemsInput);
+  return validated ? JSON.stringify(validated) : null;
+}
+
+export function boundProductNameForSchema(name: string): string {
+  const trimmed = String(name || '').trim();
+  if (trimmed.length <= 150) return trimmed;
+  return `${trimmed.slice(0, 147)}...`;
+}
+
+export function extractPrimaryItemFromItemsJson(itemsJson: string | null): { id: string; q: number; p?: number } | null {
+  const parsed = parseAndValidateOrderItems(itemsJson);
+  return parsed && parsed.length > 0 ? parsed[0] : null;
+}
+
+/**
+ * Validates that every referenced product ID exists in the catalog AND is enabled (isEnabled = 1).
+ * Deduplicates product IDs cleanly for querying while supporting duplicate items in an order.
+ * Supports transactional row locking (SELECT ... FOR UPDATE) when running inside a DB transaction.
+ */
+export async function validateOrderProductsInCatalog(
+  dbOrConn: any,
+  productIds: string[],
+  options: { lockForUpdate?: boolean } = {}
+): Promise<Map<string, { id: string; name: string; isEnabled: number }>> {
+  const normalizedIds: string[] = [];
+  for (const rawId of productIds) {
+    if (typeof rawId !== 'string') {
+      throw ApiError.badRequest("شناسه محصول در اقلام سفارش نامعتبر است.");
+    }
+    const cleanId = rawId.trim();
+    if (!cleanId || cleanId.length > 50) {
+      throw ApiError.badRequest("شناسه محصول در اقلام سفارش نامعتبر است.");
+    }
+    normalizedIds.push(cleanId);
+  }
+
+  const uniqueIds = Array.from(new Set(normalizedIds));
+  if (uniqueIds.length === 0) {
+    throw ApiError.badRequest("حداقل یک محصول معتبر باید انتخاب شود.");
+  }
+
+  const sql = options.lockForUpdate
+    ? "SELECT id, name, isEnabled FROM products WHERE id IN (?) FOR UPDATE"
+    : "SELECT id, name, isEnabled FROM products WHERE id IN (?)";
+
+  const [rows] = await dbOrConn.query(sql, [uniqueIds]) as any[];
+  const catalogMap = new Map<string, { id: string; name: string; isEnabled: number }>();
+
+  if (Array.isArray(rows)) {
+    for (const row of rows) {
+      if (!row || !row.id) continue;
+      const rowId = String(row.id).trim();
+      const isEnabledVal = row.isEnabled === true || Number(row.isEnabled) === 1 ? 1 : 0;
+      catalogMap.set(rowId, {
+        id: rowId,
+        name: String(row.name || '').trim(),
+        isEnabled: isEnabledVal
+      });
+    }
+  }
+
+  for (const reqId of uniqueIds) {
+    const found = catalogMap.get(reqId);
+    if (!found || !found.name) {
+      throw ApiError.badRequest("یک یا چند محصول انتخاب‌شده در کاتالوگ محصولات یافت نشد. لطفاً محصولات معتبر انتخاب کنید.");
+    }
+    if (found.isEnabled !== 1) {
+      throw ApiError.badRequest("یک یا چند محصول انتخاب‌شده در حال حاضر غیرفعال است و امکان ثبت در سفارش وجود ندارد.");
+    }
+  }
+
+  return catalogMap;
+}
+
+export interface ValidatedOrderItemsResult {
+  parsedItems: CompactOrderItem[];
+  compactedItemsJson: string;
+  primaryProductId: string;
+  totalQuantity: number;
+  catalogMap: Map<string, { id: string; name: string; isEnabled: number }>;
+}
+
+/**
+ * Shared validation & resolution routine reused across POST /api/orders,
+ * PATCH /api/orders/:id/edit, and PATCH /api/orders/:id/approve-edit.
+ */
+export async function validateOrderItemsAndQuantity(
+  dbOrConn: any,
+  input: {
+    itemsJson: any;
+    quantity?: any;
+    productId?: any;
+    requireStringProductId?: boolean;
+    strictEmptyProductId?: boolean;
+    invalidItemsMessage?: string;
+    mismatchQuantityMessage?: string;
+    mismatchProductIdMessage?: string;
+  },
+  options: { lockForUpdate?: boolean } = {}
+): Promise<ValidatedOrderItemsResult> {
+  const parsedItems = parseAndValidateOrderItems(input.itemsJson);
+  if (!parsedItems || parsedItems.length === 0) {
+    throw ApiError.badRequest(input.invalidItemsMessage || "اقلام سفارش (itemsJson) نامعتبر یا فاقد محصول معتبر هستند.");
+  }
+
+  const primaryItem = parsedItems[0];
+  const itemsSum = sumItemQuantitiesSafe(parsedItems);
+
+  if (input.quantity !== undefined && input.quantity !== null) {
+    const parsedTopQty = parsePositiveIntegerQuantity(input.quantity, "تعداد یا متراژ سفارش");
+    if (parsedTopQty !== itemsSum) {
+      throw ApiError.badRequest(input.mismatchQuantityMessage || "جمع تعداد یا متراژ اقلام سفارش با تعداد کل سفارش مطابقت ندارد.");
+    }
+  }
+
+  if (input.productId !== undefined) {
+    if (input.requireStringProductId) {
+      if (typeof input.productId !== "string") {
+        throw ApiError.badRequest("شناسه محصول در اصلاحیه در صورت ارسال باید یک رشته معتبر و غیرخالی باشد.");
+      }
+      const normalizedPid = sanitizeString(input.productId, { maxLength: 50, fieldName: "شناسه محصول" });
+      if (input.strictEmptyProductId && !normalizedPid) {
+        throw ApiError.badRequest("شناسه محصول در اصلاحیه نمی‌تواند خالی باشد.");
+      }
+      if (normalizedPid && normalizedPid !== primaryItem.id) {
+        throw ApiError.badRequest(input.mismatchProductIdMessage || "شناسه محصول اصلی سفارش با اولین قلم معتبر در اقلام سفارش (itemsJson) مطابقت ندارد.");
+      }
+    } else {
+      if (input.productId !== null && typeof input.productId !== "string") {
+        throw ApiError.badRequest("شناسه محصول در صورت ارسال باید یک رشته معتبر باشد.");
+      }
+      const normalizedPid = input.productId !== null
+        ? sanitizeString(input.productId, { maxLength: 50, fieldName: "شناسه محصول" })
+        : "";
+      if (normalizedPid && normalizedPid !== primaryItem.id) {
+        throw ApiError.badRequest(input.mismatchProductIdMessage || "شناسه محصول اصلی سفارش با اولین قلم معتبر در اقلام سفارش (itemsJson) مطابقت ندارد.");
+      }
+    }
+  }
+
+  const catalogMap = await validateOrderProductsInCatalog(
+    dbOrConn,
+    parsedItems.map((item) => item.id),
+    { lockForUpdate: options.lockForUpdate }
+  );
+
+  return {
+    parsedItems,
+    compactedItemsJson: JSON.stringify(parsedItems),
+    primaryProductId: primaryItem.id,
+    totalQuantity: itemsSum,
+    catalogMap
+  };
+}
+
+export async function resolveOrderProductsForCreate(
+  dbOrConn: any,
+  input: { productId?: any; productName?: any; itemsJson?: any; quantity?: any },
+  options: { lockForUpdate?: boolean } = {}
+): Promise<{ productId: string; productName: string; itemsJson: string | null; quantity: number }> {
+  if (input.productId !== undefined && input.productId !== null && typeof input.productId !== "string") {
+    throw ApiError.badRequest("شناسه محصول در صورت ارسال باید یک رشته معتبر باشد.");
+  }
+  const rawPid = sanitizeString(input.productId, { maxLength: 50, fieldName: "شناسه محصول" });
+  const rawPname = sanitizeString(input.productName, { maxLength: 200, fieldName: "نام محصول" });
+  const hasItemsInput =
+    input.itemsJson !== undefined &&
+    input.itemsJson !== null &&
+    !(typeof input.itemsJson === 'string' && input.itemsJson.trim() === '');
+
+  // Rule 1: Always parse & validate itemsJson first whenever provided, even if productId & productName are present
+  if (hasItemsInput) {
+    const validated = await validateOrderItemsAndQuantity(
+      dbOrConn,
+      {
+        itemsJson: input.itemsJson,
+        quantity: input.quantity,
+        productId: input.productId,
+        requireStringProductId: false
+      },
+      { lockForUpdate: options.lockForUpdate }
+    );
+
+    const catalogProduct = validated.catalogMap.get(validated.primaryProductId)!;
+    const resolvedPname = rawPname
+      ? boundProductNameForSchema(rawPname)
+      : boundProductNameForSchema(catalogProduct.name);
+
+    return {
+      productId: validated.primaryProductId,
+      productName: resolvedPname,
+      itemsJson: validated.compactedItemsJson,
+      quantity: validated.totalQuantity
+    };
+  }
+
+  const validatedQuantity = parsePositiveIntegerQuantity(input.quantity, "تعداد یا متراژ سفارش");
+
+  // Rule 7: Single-product path when itemsJson is legitimately omitted
+  if (rawPid) {
+    const catalogMap = await validateOrderProductsInCatalog(dbOrConn, [rawPid], {
+      lockForUpdate: options.lockForUpdate
+    });
+    const catalogProduct = catalogMap.get(rawPid)!;
+    return {
+      productId: rawPid,
+      productName: boundProductNameForSchema(rawPname || catalogProduct.name),
+      itemsJson: null,
+      quantity: validatedQuantity
+    };
+  }
+
+  if (rawPname && !rawPid) {
+    const sql = options.lockForUpdate
+      ? "SELECT id, name, isEnabled FROM products WHERE name = ? FOR UPDATE"
+      : "SELECT id, name, isEnabled FROM products WHERE name = ?";
+    const [pRows] = await dbOrConn.query(sql, [rawPname]) as any[];
+    const row = Array.isArray(pRows) ? pRows[0] : null;
+    const catalogId = row?.id ? String(row.id).trim() : "";
+    const isEnabled = row && (row.isEnabled === true || Number(row.isEnabled) === 1);
+    if (!catalogId || catalogId.length > 50) {
+      throw ApiError.badRequest("شناسه محصول معتبر برای نام محصول ارسال‌شده در کاتالوگ یافت نشد.");
+    }
+    if (!isEnabled) {
+      throw ApiError.badRequest("محصول انتخاب‌شده در حال حاضر غیرفعال است و امکان ثبت در سفارش وجود ندارد.");
+    }
+    return {
+      productId: catalogId,
+      productName: boundProductNameForSchema(rawPname),
+      itemsJson: null,
+      quantity: validatedQuantity
+    };
+  }
+
+  throw ApiError.badRequest("انتخاب حداقل یک محصول معتبر (productId/productName یا itemsJson معتبر) برای ثبت سفارش الزامی است.");
+}
+
+export async function resolveOrderProductsForApproveEdit(
+  dbOrConn: any,
+  order: any,
+  edits: Record<string, any>,
+  options: { lockForUpdate?: boolean } = {}
+): Promise<{ updateProductId?: string; updateProductName?: string; updateItemsJson?: string; validatedQuantity?: number }> {
+  const existingPid = order?.productId !== null && order?.productId !== undefined ? String(order.productId).trim() : "";
+  const existingPname = order?.productName !== null && order?.productName !== undefined ? String(order.productName).trim() : "";
+
+  const hasItemsEdit = edits.itemsJson !== undefined;
+  const hasPidEdit = edits.productId !== undefined;
+  const hasPnameEdit = edits.productName !== undefined;
+
+  const editPname = hasPnameEdit && edits.productName !== null ? sanitizeString(edits.productName, { maxLength: 200, fieldName: "نام محصول" }) : "";
+
+  // Rule 4: If itemsJson changed in approve-edit, validate it first and enforce strict rules
+  if (hasItemsEdit) {
+    const validated = await validateOrderItemsAndQuantity(
+      dbOrConn,
+      {
+        itemsJson: edits.itemsJson,
+        quantity: edits.quantity,
+        productId: edits.productId,
+        requireStringProductId: true,
+        strictEmptyProductId: true,
+        invalidItemsMessage: "اقلام اصلاحیه سفارش نامعتبر یا خالی هستند و امکان تعیین محصول اصلی وجود ندارد.",
+        mismatchQuantityMessage: "جمع تعداد یا متراژ اقلام اصلاحیه با تعداد کل سفارش مطابقت ندارد.",
+        mismatchProductIdMessage: "شناسه محصول در اصلاحیه با اولین قلم معتبر در اقلام سفارش (itemsJson) مطابقت ندارد."
+      },
+      { lockForUpdate: options.lockForUpdate }
+    );
+
+    const primaryCatalog = validated.catalogMap.get(validated.primaryProductId)!;
+    const resolvedPname = editPname
+      ? boundProductNameForSchema(editPname)
+      : boundProductNameForSchema(primaryCatalog.name);
+
+    return {
+      updateProductId: validated.primaryProductId,
+      updateProductName: resolvedPname,
+      updateItemsJson: validated.compactedItemsJson,
+      validatedQuantity: validated.totalQuantity
+    };
+  }
+
+  let validatedQuantity: number | undefined = undefined;
+  if (edits.quantity !== undefined) {
+    validatedQuantity = parsePositiveIntegerQuantity(edits.quantity, "تعداد سفارش");
+  }
+
+  const effectiveQuantity = validatedQuantity !== undefined ? validatedQuantity : Number(order?.quantity);
+
+  const hasExistingItemsJson =
+    order?.itemsJson !== undefined &&
+    order?.itemsJson !== null &&
+    !(typeof order.itemsJson === "string" && order.itemsJson.trim() === "");
+
+  let existingParsedItems: CompactOrderItem[] | null = null;
+  if (hasExistingItemsJson) {
+    existingParsedItems = parseAndValidateOrderItems(order.itemsJson);
+    if (edits.quantity !== undefined || hasPidEdit || hasPnameEdit) {
+      if (!existingParsedItems || existingParsedItems.length === 0) {
+        throw ApiError.badRequest("اقلام فعلی سفارش (itemsJson) نامعتبر هستند.");
+      }
+      if (!Number.isSafeInteger(effectiveQuantity) || effectiveQuantity < 1) {
+        throw ApiError.badRequest("تعداد کل سفارش باید عدد صحیح مثبت و امن باشد.");
+      }
+      const existingSum = sumItemQuantitiesSafe(existingParsedItems);
+      if (existingSum !== effectiveQuantity) {
+        throw ApiError.badRequest("تعداد کل سفارش در اصلاحیه با جمع اقلام فعلی سفارش مطابقت ندارد.");
+      }
+      await validateOrderProductsInCatalog(
+        dbOrConn,
+        existingParsedItems.map((item) => item.id),
+        { lockForUpdate: options.lockForUpdate }
+      );
+    }
+  }
+
+  const editPid = hasPidEdit && edits.productId !== null ? sanitizeString(edits.productId, { maxLength: 50, fieldName: "شناسه محصول" }) : "";
+  const existingPrimary = existingParsedItems && existingParsedItems.length > 0 ? existingParsedItems[0] : null;
+
+  if (!hasPidEdit && !hasPnameEdit) {
+    if (existingPid && existingPname) {
+      if (existingPrimary && existingPid !== existingPrimary.id) {
+        return {
+          updateProductId: existingPrimary.id,
+          updateProductName: boundProductNameForSchema(existingPname),
+          ...(validatedQuantity !== undefined ? { validatedQuantity } : {})
+        };
+      }
+      return validatedQuantity !== undefined ? { validatedQuantity } : {};
+    }
+    const fallbackPid = existingPrimary?.id || existingPid || "";
+    let fallbackPname = existingPname;
+    if (fallbackPid && !fallbackPname) {
+      const catalogMap = await validateOrderProductsInCatalog(dbOrConn, [fallbackPid], {
+        lockForUpdate: options.lockForUpdate
+      });
+      fallbackPname = boundProductNameForSchema(catalogMap.get(fallbackPid)!.name);
+    }
+    if (!fallbackPid || !fallbackPname) {
+      throw ApiError.badRequest("اطلاعات محصول سفارش قابل تعیین نیست.");
+    }
+    return {
+      updateProductId: fallbackPid,
+      updateProductName: boundProductNameForSchema(fallbackPname),
+      ...(validatedQuantity !== undefined ? { validatedQuantity } : {})
+    };
+  }
+
+  let resolvedPid = editPid;
+  let resolvedPname = editPname ? boundProductNameForSchema(editPname) : "";
+
+  if (hasPidEdit && !resolvedPid) {
+    if (resolvedPname) {
+      const sql = options.lockForUpdate
+        ? "SELECT id, name, isEnabled FROM products WHERE name = ? FOR UPDATE"
+        : "SELECT id, name, isEnabled FROM products WHERE name = ?";
+      const [pRows] = await dbOrConn.query(sql, [resolvedPname]) as any[];
+      const row = Array.isArray(pRows) ? pRows[0] : null;
+      const catalogId = row?.id ? String(row.id).trim() : "";
+      const isEnabled = row && (row.isEnabled === true || Number(row.isEnabled) === 1);
+      if (!catalogId || catalogId.length > 50 || !isEnabled) {
+        throw ApiError.badRequest("شناسه محصول در اصلاحیه نمی‌تواند خالی یا NULL باشد.");
+      }
+      resolvedPid = catalogId;
+    } else {
+      throw ApiError.badRequest("شناسه محصول در اصلاحیه نمی‌تواند خالی یا NULL باشد.");
+    }
+  }
+
+  if (hasPnameEdit && !resolvedPname) {
+    const lookupPid = resolvedPid || existingPid;
+    if (!lookupPid) {
+      throw ApiError.badRequest("نام محصول در اصلاحیه نمی‌تواند خالی یا NULL باشد.");
+    }
+    const catalogMap = await validateOrderProductsInCatalog(dbOrConn, [lookupPid], {
+      lockForUpdate: options.lockForUpdate
+    });
+    resolvedPname = boundProductNameForSchema(catalogMap.get(lookupPid)!.name);
+  }
+
+  if (!hasPidEdit) {
+    if (existingPid) {
+      resolvedPid = existingPid;
+    } else if (resolvedPname) {
+      const sql = options.lockForUpdate
+        ? "SELECT id, name, isEnabled FROM products WHERE name = ? FOR UPDATE"
+        : "SELECT id, name, isEnabled FROM products WHERE name = ?";
+      const [pRows] = await dbOrConn.query(sql, [resolvedPname]) as any[];
+      const row = Array.isArray(pRows) ? pRows[0] : null;
+      const isEnabled = row && (row.isEnabled === true || Number(row.isEnabled) === 1);
+      if (!isEnabled) {
+        throw ApiError.badRequest("محصول انتخاب‌شده در حال حاضر غیرفعال است.");
+      }
+      resolvedPid = row?.id ? String(row.id).trim() : "";
+    }
+  }
+
+  if (!resolvedPid) {
+    throw ApiError.badRequest("اطلاعات محصول در اصلاحیه نامعتبر است و قابل ثبت با مقدار NULL نمی‌باشد.");
+  }
+
+  // Always verify the resolved product exists & isEnabled = 1 in catalog
+  const resolvedCatalogMap = await validateOrderProductsInCatalog(dbOrConn, [resolvedPid], {
+    lockForUpdate: options.lockForUpdate
+  });
+
+  if (!hasPnameEdit) {
+    if (resolvedPid === existingPid && existingPname) {
+      resolvedPname = boundProductNameForSchema(existingPname);
+    } else {
+      resolvedPname = boundProductNameForSchema(resolvedCatalogMap.get(resolvedPid)!.name);
+    }
+  }
+
+  // Rule 5: Never save a productId that conflicts with the first valid item of order.itemsJson
+  if (existingPrimary && resolvedPid !== existingPrimary.id) {
+    throw ApiError.badRequest("شناسه محصول اصلاحیه با اولین قلم معتبر در اقلام فعلی سفارش (itemsJson) مطابقت ندارد.");
+  }
+
+  if (!resolvedPid || !resolvedPname) {
+    throw ApiError.badRequest("اطلاعات محصول در اصلاحیه نامعتبر است و قابل ثبت با مقدار NULL نمی‌باشد.");
+  }
+
+  return {
+    updateProductId: resolvedPid,
+    updateProductName: resolvedPname,
+    ...(validatedQuantity !== undefined ? { validatedQuantity } : {})
+  };
+}
+
 // Load environment variables
 dotenv.config();
 
@@ -1590,61 +2148,35 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-// Helper to compact itemsJson before storing to database
-function compactItemsJson(itemsInput: any): string | null {
-  if (!itemsInput) return null;
-  let itemsArray: any[] = [];
-  if (typeof itemsInput === 'string') {
-    const trimmed = itemsInput.trim();
-    if (!trimmed || (!trimmed.startsWith('[') && !trimmed.startsWith('{'))) {
-      return null;
-    }
-    try {
-      const parsed = JSON.parse(trimmed);
-      itemsArray = Array.isArray(parsed) ? parsed : [parsed];
-    } catch {
-      return null;
-    }
-  } else if (Array.isArray(itemsInput)) {
-    itemsArray = itemsInput;
-  } else if (typeof itemsInput === 'object' && itemsInput !== null) {
-    itemsArray = [itemsInput];
-  } else {
-    return null;
-  }
-
-  if (!Array.isArray(itemsArray) || itemsArray.length === 0) return null;
-
-  const validItems = itemsArray.filter((item: any) => item && typeof item === 'object');
-  if (validItems.length === 0) return null;
-
-  const compact = validItems.map((item: any) => {
-    const pid = item.productId || item.id || item.prodId || '';
-    const qty = Number(item.quantity ?? item.q ?? 0);
-    const price = item.pricePerUnit ?? item.p;
-    const entry: any = { id: String(pid), q: isNaN(qty) ? 0 : qty };
-    if (price !== undefined && price !== null && !isNaN(Number(price))) {
-      entry.p = Number(price);
-    }
-    return entry;
-  });
-
-  return JSON.stringify(compact);
-}
-
   app.post("/api/orders", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN", "REPRESENTATIVE"), async (req, res) => {
     try {
       const db = getDbPool();
-      const rawBuyerName = (req.body.buyerName || req.body.customerName || "").trim();
+      if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+        return sendApiError(res, 400, "بدنه درخواست ثبت سفارش باید یک آبجکت JSON معتبر باشد.");
+      }
+      const rawBuyerName =
+        typeof req.body.buyerName === "string"
+          ? req.body.buyerName.trim()
+          : typeof req.body.customerName === "string"
+          ? req.body.customerName.trim()
+          : "";
       const safeBuyerName = sanitizeString(rawBuyerName, { allowEmpty: false, maxLength: 200, fieldName: "مشخصات خریدار" });
-      const safeCustomerName = sanitizeString(req.body.customerName || rawBuyerName, { allowEmpty: false, maxLength: 200, fieldName: "نام مشتری" });
+      const safeCustomerName = sanitizeString(
+        typeof req.body.customerName === "string" ? req.body.customerName : rawBuyerName,
+        { allowEmpty: false, maxLength: 200, fieldName: "نام مشتری" }
+      );
       const safePhone = validatePhoneNumber(req.body.phoneNumber, "شماره تماس خریدار");
       const safeCity = sanitizeString(req.body.destinationCity, { maxLength: 100, defaultValue: "نامشخص" });
       const safeAddress = sanitizeString(req.body.exactAddress, { maxLength: 1000, defaultValue: "" });
-      const safeQuantity = validateNumber(req.body.quantity, "تعداد یا متراژ سفارش", { min: 0.01, defaultValue: 1 });
+      const hasItemsInputOnReq =
+        req.body.itemsJson !== undefined &&
+        req.body.itemsJson !== null &&
+        !(typeof req.body.itemsJson === "string" && req.body.itemsJson.trim() === "");
+      const preValidatedQuantity =
+        !hasItemsInputOnReq || (req.body.quantity !== undefined && req.body.quantity !== null)
+          ? parsePositiveIntegerQuantity(req.body.quantity, "تعداد یا متراژ سفارش")
+          : undefined;
       const safeUnit = sanitizeString(req.body.unit, { maxLength: 50, defaultValue: "متر مربع" });
-      const safeProductId = sanitizeString(req.body.productId, { maxLength: 100 });
-      const safeProductName = sanitizeString(req.body.productName, { maxLength: 200 });
       const safeNotes = sanitizeString(req.body.notes, { maxLength: 2000 });
       const safeAgentCodeInput = sanitizeString(req.body.agentCode, { maxLength: 50 });
       const safePaymentTrackingCode = sanitizeString(req.body.paymentTrackingCode, { maxLength: 100 });
@@ -1652,13 +2184,16 @@ function compactItemsJson(itemsInput: any): string | null {
       const safePaymentReceiptName = sanitizeString(req.body.paymentReceiptName, { maxLength: 200 });
       const safeDestinationCountry = sanitizeString(req.body.destinationCountry, { maxLength: 100 });
       const safeDeliveryLocationUrl = sanitizeString(req.body.deliveryLocationUrl, { maxLength: 500 });
-      const isExportOrder = req.body.isExportOrder ? 1 : 0;
-      
-      const formattedItemsJson = compactItemsJson(req.body.itemsJson);
+      if (req.body.isExportOrder !== undefined && typeof req.body.isExportOrder !== "boolean") {
+        return sendApiError(res, 400, "Invalid export-order flag.");
+      }
+      const isExportOrder = req.body.isExportOrder === true ? 1 : 0;
+
       const id = `ord-${Date.now()}`;
       
       // Generate meaningful order number based on Jalali Date & Time (e.g. TCL-14030507-142508)
       let orderNumber = '';
+      const orderNumberSuffix = crypto.randomBytes(3).toString("hex").toUpperCase();
       try {
         const d = new Date();
         const parts = new Intl.DateTimeFormat("en-US-u-ca-persian", {
@@ -1672,12 +2207,12 @@ function compactItemsJson(itemsInput: any): string | null {
         const hour = getPart("hour").padStart(2, "0");
         const minute = getPart("minute").padStart(2, "0");
         const second = getPart("second").padStart(2, "0");
-        orderNumber = `TCI-${year}${month}${day}-${hour}${minute}${second}`;
+        orderNumber = `TCI-${year}${month}${day}-${hour}${minute}${second}-${orderNumberSuffix}`;
       } catch (err) {
         const now = new Date();
         const yyyymmdd = now.toISOString().slice(0, 10).replace(/-/g, '');
         const hhmmss = now.toTimeString().slice(0, 8).replace(/:/g, '');
-        orderNumber = `TCI-${yyyymmdd}-${hhmmss}`;
+        orderNumber = `TCI-${yyyymmdd}-${hhmmss}-${orderNumberSuffix}`;
       }
 
       const createdAt = new Date().toISOString();
@@ -1698,6 +2233,21 @@ function compactItemsJson(itemsInput: any): string | null {
       const connection = await db.getConnection();
       try {
         await connection.beginTransaction();
+
+        const resolvedProducts = await resolveOrderProductsForCreate(
+          connection,
+          {
+            productId: req.body.productId,
+            productName: req.body.productName,
+            itemsJson: req.body.itemsJson,
+            quantity: preValidatedQuantity
+          },
+          { lockForUpdate: true }
+        );
+        const safeProductId = resolvedProducts.productId;
+        const safeProductName = resolvedProducts.productName;
+        const formattedItemsJson = resolvedProducts.itemsJson;
+        const safeQuantity = resolvedProducts.quantity;
           
         await connection.query(`
           INSERT INTO orders (
@@ -1705,7 +2255,7 @@ function compactItemsJson(itemsInput: any): string | null {
             destinationCity, exactAddress, phoneNumber, buyerName, notes, createdAt, status, priorityIndex,
             itemsJson, paymentTrackingCode, paymentReceiptUrl, paymentReceiptName, isExportOrder, destinationCountry, deliveryLocationUrl
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
-        `, [id, orderNumber, safeCustomerName, effectiveAgentCode, safeProductId || null, safeProductName || null, safeQuantity, safeUnit, safeCity, safeAddress, safePhone, safeBuyerName || null, safeNotes || null, createdAt, status, formattedItemsJson || null, safePaymentTrackingCode || null, safePaymentReceiptUrl || null, safePaymentReceiptName || null, isExportOrder, safeDestinationCountry || null, safeDeliveryLocationUrl || null]);
+        `, [id, orderNumber, safeCustomerName, effectiveAgentCode, safeProductId, safeProductName, safeQuantity, safeUnit, safeCity, safeAddress, safePhone, safeBuyerName || null, safeNotes || null, createdAt, status, formattedItemsJson || null, safePaymentTrackingCode || null, safePaymentReceiptUrl || null, safePaymentReceiptName || null, isExportOrder, safeDestinationCountry || null, safeDeliveryLocationUrl || null]);
 
         await connection.query(`
           INSERT INTO order_history (orderId, status, updatedAt, comment)
@@ -1757,7 +2307,7 @@ function compactItemsJson(itemsInput: any): string | null {
         await connection.query("UPDATE orders SET deliveryLocationUrl = ? WHERE id = ?", [safeLocationUrl || null, safeId]);
         await connection.query(`
           INSERT INTO order_history (orderId, status, updatedAt, comment)
-          SELECT status, status, ?, ? FROM orders WHERE id = ?
+          SELECT id, status, ?, ? FROM orders WHERE id = ?
         `, [updatedAt, safeLocationUrl ? "بروزرسانی موقعیت مکانی و لینک نقشه تخلیه بار" : "حذف/ثبت مجدد لوکیشن نقشه تخلیه بار", safeId]);
 
         await connection.commit();
@@ -1912,7 +2462,7 @@ function compactItemsJson(itemsInput: any): string | null {
 
         await connection.query(`
           INSERT INTO order_history (orderId, status, updatedAt, comment)
-          SELECT status, ?, ?, ? FROM orders WHERE id = ?
+          SELECT id, status, ?, ? FROM orders WHERE id = ?
         `, [updatedAt, `الصاق/ویرایش فیش واریزی بانک${safeReceiptName ? ` (${safeReceiptName})` : ''}`, safeId]);
 
         await connection.commit();
@@ -1935,51 +2485,125 @@ function compactItemsJson(itemsInput: any): string | null {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
-      const rawEditData = req.body || {};
+      if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+        return sendApiError(res, 400, "بدنه درخواست ویرایش باید یک آبجکت JSON معتبر باشد.");
+      }
+      const rawEditData = req.body;
+      if (rawEditData.productId !== undefined && typeof rawEditData.productId !== "string") {
+        return sendApiError(res, 400, "Invalid product ID type.");
+      }
+      if (rawEditData.isExportOrder !== undefined && typeof rawEditData.isExportOrder !== "boolean") {
+        return sendApiError(res, 400, "Invalid export-order flag.");
+      }
       
       const cleanEditData: Record<string, any> = {};
       if (rawEditData.customerName !== undefined) cleanEditData.customerName = sanitizeString(rawEditData.customerName, { maxLength: 200 });
       if (rawEditData.phoneNumber !== undefined) cleanEditData.phoneNumber = validatePhoneNumber(rawEditData.phoneNumber);
       if (rawEditData.destinationCity !== undefined) cleanEditData.destinationCity = sanitizeString(rawEditData.destinationCity, { maxLength: 100 });
       if (rawEditData.exactAddress !== undefined) cleanEditData.exactAddress = sanitizeString(rawEditData.exactAddress, { maxLength: 1000 });
-      if (rawEditData.quantity !== undefined) cleanEditData.quantity = validateNumber(rawEditData.quantity, "تعداد سفارش", { min: 0.01 });
       if (rawEditData.unit !== undefined) cleanEditData.unit = sanitizeString(rawEditData.unit, { maxLength: 50 });
+      if (rawEditData.productId !== undefined) {
+        cleanEditData.productId = typeof rawEditData.productId === "string"
+          ? sanitizeString(rawEditData.productId, { maxLength: 50 })
+          : rawEditData.productId;
+      }
+      if (rawEditData.productName !== undefined) {
+        cleanEditData.productName = rawEditData.productName === null ? null : sanitizeString(rawEditData.productName, { maxLength: 200 });
+      }
       if (rawEditData.notes !== undefined) cleanEditData.notes = sanitizeString(rawEditData.notes, { maxLength: 2000 });
       if (rawEditData.buyerName !== undefined) cleanEditData.buyerName = sanitizeString(rawEditData.buyerName, { maxLength: 200 });
       if (rawEditData.deliveryLocationUrl !== undefined) cleanEditData.deliveryLocationUrl = sanitizeString(rawEditData.deliveryLocationUrl, { maxLength: 500 });
-      if (rawEditData.itemsJson !== undefined) cleanEditData.itemsJson = compactItemsJson(rawEditData.itemsJson);
+      const hasEditItems = rawEditData.itemsJson !== undefined;
+      if (!hasEditItems && rawEditData.quantity !== undefined) {
+        cleanEditData.quantity = parsePositiveIntegerQuantity(rawEditData.quantity, "تعداد سفارش");
+      }
       if (rawEditData.vehicleType !== undefined) cleanEditData.vehicleType = sanitizeString(rawEditData.vehicleType, { maxLength: 100 });
       if (rawEditData.paymentTrackingCode !== undefined) cleanEditData.paymentTrackingCode = sanitizeString(rawEditData.paymentTrackingCode, { maxLength: 100 });
       if (rawEditData.paymentReceiptUrl !== undefined) cleanEditData.paymentReceiptUrl = sanitizeString(rawEditData.paymentReceiptUrl, { maxLength: 500 });
       if (rawEditData.paymentReceiptName !== undefined) cleanEditData.paymentReceiptName = sanitizeString(rawEditData.paymentReceiptName, { maxLength: 200 });
       if (rawEditData.destinationCountry !== undefined) cleanEditData.destinationCountry = sanitizeString(rawEditData.destinationCountry, { maxLength: 100 });
+      if (rawEditData.isExportOrder !== undefined) cleanEditData.isExportOrder = rawEditData.isExportOrder;
 
       const updatedAt = new Date().toISOString();
-
-      const pendingEditData = JSON.stringify({
-        ...cleanEditData,
-        editedAt: updatedAt
-      });
 
       const connection = await db.getConnection();
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
+        const [ordRows] = await connection.query("SELECT * FROM orders WHERE id = ?", [safeId]) as any[];
         const check = checkOrderOwnership(ordRows[0], req.user);
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
 
-        const currentStatus = ordRows[0]?.status || 'PENDING_APPROVAL';
+        const existingOrder = ordRows[0];
+        const currentStatus = existingOrder?.status || 'PENDING_APPROVAL';
 
         if (currentStatus === 'LOADED_AND_DISPATCHED' || currentStatus === 'REJECTED') {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, 400, 'امکان ویرایش سفارش پس از صدور ترخیص یا لغو سفارش وجود ندارد.');
         }
+
+        if (hasEditItems) {
+          const validatedEdit = await validateOrderItemsAndQuantity(
+            connection,
+            {
+              itemsJson: rawEditData.itemsJson,
+              quantity: rawEditData.quantity,
+              productId: typeof cleanEditData.productId === "string" && cleanEditData.productId.trim() !== ""
+                ? cleanEditData.productId
+                : undefined,
+              requireStringProductId: false,
+              invalidItemsMessage: "اقلام ویرایش‌شده سفارش (itemsJson) نامعتبر یا فاقد مقادیر صحیح است.",
+              mismatchQuantityMessage: "جمع تعداد یا متراژ اقلام ویرایش‌شده با تعداد کل سفارش مطابقت ندارد.",
+              mismatchProductIdMessage: "شناسه محصول اصلی در ویرایش با اولین قلم اقلام سفارش (itemsJson) مطابقت ندارد."
+            },
+            { lockForUpdate: true }
+          );
+          cleanEditData.itemsJson = validatedEdit.compactedItemsJson;
+          cleanEditData.quantity = validatedEdit.totalQuantity;
+        } else {
+          const hasExistingItemsJson =
+            existingOrder?.itemsJson !== undefined &&
+            existingOrder?.itemsJson !== null &&
+            !(typeof existingOrder.itemsJson === "string" && existingOrder.itemsJson.trim() === "");
+
+          if (hasExistingItemsJson && (cleanEditData.quantity !== undefined || (typeof cleanEditData.productId === "string" && cleanEditData.productId.trim() !== ""))) {
+            const existingItems = parseAndValidateOrderItems(existingOrder.itemsJson);
+            if (!existingItems || existingItems.length === 0) {
+              await connection.rollback();
+              return sendApiError(res, 400, "اقلام فعلی سفارش (itemsJson) نامعتبر هستند.");
+            }
+            if (cleanEditData.quantity !== undefined) {
+              const existingSum = sumItemQuantitiesSafe(existingItems);
+              if (existingSum !== cleanEditData.quantity) {
+                await connection.rollback();
+                return sendApiError(res, 400, "تعداد کل سفارش با جمع اقلام فعلی سفارش مطابقت ندارد.");
+              }
+            }
+            if (typeof cleanEditData.productId === "string" && cleanEditData.productId.trim() !== "") {
+              if (cleanEditData.productId.trim() !== existingItems[0].id) {
+                await connection.rollback();
+                return sendApiError(res, 400, "شناسه محصول ویرایش با اولین قلم در اقلام فعلی سفارش (itemsJson) مطابقت ندارد.");
+              }
+            }
+            await validateOrderProductsInCatalog(
+              connection,
+              existingItems.map((item) => item.id),
+              { lockForUpdate: true }
+            );
+          } else if (typeof cleanEditData.productId === "string" && cleanEditData.productId.trim() !== "") {
+            await validateOrderProductsInCatalog(connection, [cleanEditData.productId.trim()], {
+              lockForUpdate: true
+            });
+          }
+        }
+
+        const pendingEditData = JSON.stringify({
+          ...cleanEditData,
+          editedAt: updatedAt
+        });
 
         await connection.query(
           "UPDATE orders SET hasPendingEdit = 1, pendingEditData = ? WHERE id = ?",
@@ -2030,7 +2654,26 @@ function compactItemsJson(itemsInput: any): string | null {
           return sendApiError(res, 400, "اطلاعات اصلاحیه جهت تایید یافت نشد");
         }
 
-        const edits = JSON.parse(order.pendingEditData);
+        let edits: Record<string, any>;
+        try {
+          const parsed = JSON.parse(order.pendingEditData);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            await connection.rollback();
+            return sendApiError(res, 400, "فرمت اطلاعات اصلاحیه نامعتبر است");
+          }
+          edits = parsed;
+          if (edits.isExportOrder !== undefined && typeof edits.isExportOrder !== "boolean") {
+            await connection.rollback();
+            return sendApiError(res, 400, "Invalid export-order flag in pending edit.");
+          }
+        } catch {
+          await connection.rollback();
+          return sendApiError(res, 400, "اطلاعات اصلاحیه قابل خواندن نیست");
+        }
+
+        const resolvedEditProducts = await resolveOrderProductsForApproveEdit(connection, order, edits, {
+          lockForUpdate: true
+        });
 
         const updateFields: string[] = [];
         const updateParams: any[] = [];
@@ -2040,10 +2683,25 @@ function compactItemsJson(itemsInput: any): string | null {
         if (edits.destinationCity !== undefined) { updateFields.push("destinationCity = ?"); updateParams.push(edits.destinationCity || null); }
         if (edits.exactAddress !== undefined) { updateFields.push("exactAddress = ?"); updateParams.push(edits.exactAddress || null); }
         if (edits.deliveryLocationUrl !== undefined) { updateFields.push("deliveryLocationUrl = ?"); updateParams.push(edits.deliveryLocationUrl || null); }
-        if (edits.itemsJson !== undefined) { updateFields.push("itemsJson = ?"); updateParams.push(edits.itemsJson || null); }
-        if (edits.quantity !== undefined) { updateFields.push("quantity = ?"); updateParams.push(edits.quantity); }
-        if (edits.productName !== undefined) { updateFields.push("productName = ?"); updateParams.push(edits.productName || null); }
-        if (edits.productId !== undefined) { updateFields.push("productId = ?"); updateParams.push(edits.productId || null); }
+        if (resolvedEditProducts.updateItemsJson !== undefined) {
+          updateFields.push("itemsJson = ?");
+          updateParams.push(resolvedEditProducts.updateItemsJson);
+        }
+        if (resolvedEditProducts.validatedQuantity !== undefined) {
+          updateFields.push("quantity = ?");
+          updateParams.push(resolvedEditProducts.validatedQuantity);
+        } else if (edits.quantity !== undefined) {
+          updateFields.push("quantity = ?");
+          updateParams.push(edits.quantity);
+        }
+        if (resolvedEditProducts.updateProductName !== undefined) {
+          updateFields.push("productName = ?");
+          updateParams.push(resolvedEditProducts.updateProductName);
+        }
+        if (resolvedEditProducts.updateProductId !== undefined) {
+          updateFields.push("productId = ?");
+          updateParams.push(resolvedEditProducts.updateProductId);
+        }
         if (edits.unit !== undefined) { updateFields.push("unit = ?"); updateParams.push(edits.unit || null); }
         if (edits.notes !== undefined) { updateFields.push("notes = ?"); updateParams.push(edits.notes || null); }
         if (edits.vehicleType !== undefined) { updateFields.push("vehicleType = ?"); updateParams.push(edits.vehicleType || null); }
@@ -2296,15 +2954,21 @@ function compactItemsJson(itemsInput: any): string | null {
       const { orderIds } = req.body || {};
       let targetIds: string[] = [];
 
+      if (orderIds !== undefined && !Array.isArray(orderIds)) {
+        return sendApiError(res, 400, "فهرست شناسه سفارش‌ها نامعتبر است.");
+      }
+
       if (Array.isArray(orderIds) && orderIds.length > 0) {
-        targetIds = orderIds.map((item: any) => validateId(item, "شناسه سفارش"));
+        targetIds = [...new Set(orderIds.map((item: any) => validateId(item, "شناسه سفارش")))];
       } else {
-        const [pendingRows] = await db.query("SELECT id FROM orders WHERE status = 'PENDING_APPROVAL'") as any[];
-        targetIds = pendingRows.map((r: any) => r.id);
+        const [pendingRows] = await db.query(
+          "SELECT id FROM orders WHERE status = 'PENDING_APPROVAL'"
+        ) as any[];
+        targetIds = [...new Set<string>(pendingRows.map((r: any) => validateId(r.id, "شناسه سفارش")))];
       }
 
       if (targetIds.length === 0) {
-        return sendApiError(res, 400, 'هیچ سفارشی جهت تایید انتخاب نشده است.');
+        return sendApiError(res, 400, "هیچ سفارشی جهت تایید انتخاب نشده است.");
       }
 
       const connection = await db.getConnection();
@@ -2312,18 +2976,32 @@ function compactItemsJson(itemsInput: any): string | null {
         await connection.beginTransaction();
         const updatedAt = new Date().toISOString();
         const status = "APPROVED_BY_SALES";
+        let changedCount = 0;
 
         for (const orderId of targetIds) {
-          await connection.query("UPDATE orders SET status = ? WHERE id = ? AND status = 'PENDING_APPROVAL'", [status, orderId]);
+          const [updateResult] = await connection.query(
+            "UPDATE orders SET status = ? WHERE id = ? AND status = 'PENDING_APPROVAL'",
+            [status, orderId]
+          );
+
+          if (Number((updateResult as any)?.affectedRows ?? 0) !== 1) {
+            continue;
+          }
+
+          changedCount++;
           await connection.query(`
             INSERT INTO order_history (orderId, status, updatedAt, comment)
             VALUES (?, ?, ?, ?)
-          `, [orderId, status, updatedAt, 'تایید دسته‌جمعی سفارشات انتخاب‌شده توسط مدیر فروش']);
+          `, [orderId, status, updatedAt, "تایید دسته‌جمعی سفارشات انتخاب‌شده توسط مدیر فروش"]);
         }
 
         await connection.commit();
-        clearAllRouteCaches();
-        res.json({ success: true, count: targetIds.length });
+
+        if (changedCount > 0) {
+          clearAllRouteCaches();
+        }
+
+        return res.json({ success: true, count: changedCount });
       } catch (txErr) {
         await connection.rollback();
         throw txErr;
@@ -2335,48 +3013,63 @@ function compactItemsJson(itemsInput: any): string | null {
       return handleServerError(res, err, req.originalUrl || req.url);
     }
   });
-
   app.post("/api/orders/bulk-dispatch", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
     try {
       const db = getDbPool();
-      const [approvedRows] = await db.query("SELECT id FROM orders WHERE status = 'APPROVED_BY_SALES'") as any[];
+      const [approvedRows] = await db.query(
+        "SELECT id FROM orders WHERE status = 'APPROVED_BY_SALES'"
+      ) as any[];
+
       if (approvedRows.length === 0) {
-        return sendApiError(res, 400, 'هیچ سفارش تایید شده‌ای جهت ارسال به کارخانه یافت نشد.');
+        return sendApiError(res, 400, "هیچ سفارش تایید شده‌ای جهت ارسال به کارخانه یافت نشد.");
       }
 
+      const targetIds = [...new Set(approvedRows.map((row: any) => row.id))];
       const connection = await db.getConnection();
+
       try {
         await connection.beginTransaction();
-        const now = Date.now();
+        const batchTime = new Date().toISOString();
         const status = "SENT_TO_FACTORY";
+        let changedCount = 0;
 
-        for (let idx = 0; idx < approvedRows.length; idx++) {
-          const order = approvedRows[idx];
-          const sentTime = new Date(now + idx * 1000).toISOString();
+        for (const orderId of targetIds) {
           const updatedAt = new Date().toISOString();
-          
-          await connection.query("UPDATE orders SET status = ?, sentToFactoryAt = ? WHERE id = ?", [status, sentTime, order.id]);
+
+          const [updateResult] = await connection.query(
+            "UPDATE orders SET status = ?, sentToFactoryAt = ? WHERE id = ? AND status = 'APPROVED_BY_SALES'",
+            [status, batchTime, orderId]
+          );
+
+          if (Number((updateResult as any)?.affectedRows ?? 0) !== 1) {
+            continue;
+          }
+
+          changedCount++;
           await connection.query(`
             INSERT INTO order_history (orderId, status, updatedAt, comment)
             VALUES (?, ?, ?, ?)
-          `, [order.id, status, updatedAt, 'ارسال دسته‌جمعی به خط کارخانه / اولویت‌بندی پیش‌فرض تأمین وسیله نقلیه در ترابری طبرستان']);
+          `, [orderId, status, updatedAt, "ارسال دسته‌جمعی به خط کارخانه / اولویت‌بندی پیش‌فرض تأمین وسیله نقلیه در ترابری طبرستان"]);
         }
 
         await connection.commit();
-        clearAllRouteCaches();
-        res.json({ success: true, count: approvedRows.length });
+
+        if (changedCount > 0) {
+          clearAllRouteCaches();
+        }
+
+        return res.json({ success: true, count: changedCount });
       } catch (txErr) {
         await connection.rollback();
         throw txErr;
       } finally {
-         connection.release();
+        connection.release();
       }
     } catch (err: any) {
       console.error("Error in POST /api/orders/bulk-dispatch:", err);
       return handleServerError(res, err, req.originalUrl || req.url);
     }
   });
-
   app.put("/api/orders/reorder-priorities", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
     try {
       const db = getDbPool();

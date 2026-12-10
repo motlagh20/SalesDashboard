@@ -115,11 +115,14 @@ export default function FactoryDashboard({
     return true;
   });
 
-  // مرتب‌سازی صف بر اساس زمان ارسال به کارخانه (اولویت با سفارشاتی است که زودتر ارسال شده‌اند)
+  // مرتب‌سازی صف بر اساس اولویت سفارش؛ در اولویت برابر، سفارش جدیدتر بالاتر (سیاست D-15)
   const sortedOrders = [...filteredOrders].sort((a, b) => {
-    const timeA = a.sentToFactoryAt ? new Date(a.sentToFactoryAt).getTime() : new Date(a.createdAt).getTime();
-    const timeB = b.sentToFactoryAt ? new Date(b.sentToFactoryAt).getTime() : new Date(b.createdAt).getTime();
-    return timeA - timeB;
+    const priorityA = a.priorityIndex || 0;
+    const priorityB = b.priorityIndex || 0;
+    if (priorityA !== priorityB) {
+      return priorityA - priorityB;
+    }
+    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
   });
 
   const handleAssignSubmit = (e: React.FormEvent, orderId: string) => {
