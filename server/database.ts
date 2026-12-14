@@ -1935,19 +1935,102 @@ async function ensureColumnExists(db: mysql.Pool, tableName: string, columnName:
 }
 
 /**
+ * R-03: single source of truth for the `orders` table schema.
+ * - Array order is the physical column order of a fully migrated table.
+ * - `core` columns are created only by CREATE TABLE and are never added by
+ *   migration (several are NOT NULL without a default).
+ * - Non-core columns are ensured on existing tables. `strictMigration` marks the
+ *   SEC-011 columns whose SQL errors must propagate; all others stay lenient.
+ * The legacy MODIFY COLUMN ... LONGTEXT block in bootstrapDatabase is kept for old tables.
+ */
+export interface OrdersColumnDef {
+  readonly name: string;
+  readonly definition: string;
+  readonly core: boolean;
+  readonly strictMigration?: boolean;
+}
+
+export const ORDERS_COLUMN_DEFS: readonly OrdersColumnDef[] = [
+  { name: "id", definition: "VARCHAR(50) PRIMARY KEY", core: true },
+  { name: "orderNumber", definition: "VARCHAR(50) NOT NULL UNIQUE", core: true },
+  { name: "customerName", definition: "VARCHAR(150) NOT NULL", core: true },
+  { name: "agentCode", definition: "VARCHAR(50) NOT NULL", core: true },
+  { name: "productId", definition: "VARCHAR(50) NOT NULL", core: true },
+  { name: "productName", definition: "VARCHAR(150) NOT NULL", core: true },
+  { name: "quantity", definition: "INT NOT NULL", core: true },
+  { name: "unit", definition: "VARCHAR(50) NOT NULL", core: true },
+  { name: "destinationCity", definition: "VARCHAR(100) NOT NULL", core: true },
+  { name: "exactAddress", definition: "LONGTEXT NULL", core: true },
+  { name: "phoneNumber", definition: "VARCHAR(20) NOT NULL", core: true },
+  { name: "buyerName", definition: "VARCHAR(255) NULL", core: false },
+  { name: "notes", definition: "LONGTEXT NULL", core: true },
+  { name: "createdAt", definition: "VARCHAR(50) NOT NULL", core: true },
+  { name: "sentToFactoryAt", definition: "VARCHAR(50) NULL", core: false },
+  { name: "status", definition: "VARCHAR(50) NOT NULL", core: true },
+  { name: "priorityIndex", definition: "INT DEFAULT 0", core: false },
+  { name: "rejectionReason", definition: "TEXT", core: false },
+  { name: "vehicleType", definition: "VARCHAR(100) NULL", core: false },
+  { name: "driverName", definition: "VARCHAR(100) NULL", core: false },
+  { name: "driverPhone", definition: "VARCHAR(20) NULL", core: false },
+  { name: "licensePlate", definition: "VARCHAR(50) NULL", core: false },
+  { name: "shippingAgency", definition: "VARCHAR(150) NULL", core: false },
+  { name: "estimatedArrival", definition: "VARCHAR(100) NULL", core: false },
+  { name: "itemsJson", definition: "LONGTEXT NULL", core: false },
+  { name: "paymentTrackingCode", definition: "VARCHAR(150) NULL", core: false },
+  { name: "paymentReceiptUrl", definition: "LONGTEXT NULL", core: false },
+  { name: "paymentReceiptName", definition: "VARCHAR(255) NULL", core: false },
+  { name: "billOfLadingNumber", definition: "VARCHAR(100) NULL", core: false },
+  { name: "shippingCompanyId", definition: "VARCHAR(150) NULL", core: false },
+  { name: "isExportOrder", definition: "TINYINT(1) DEFAULT 0", core: false },
+  { name: "destinationCountry", definition: "VARCHAR(100) NULL", core: false },
+  { name: "deliveryLocationUrl", definition: "TEXT NULL", core: false },
+  { name: "hasPendingEdit", definition: "TINYINT(1) DEFAULT 0", core: false },
+  { name: "pendingEditData", definition: "LONGTEXT NULL", core: false },
+  { name: "warehouseDetails", definition: "LONGTEXT NULL", core: false },
+  { name: "securityGateDetails", definition: "LONGTEXT NULL", core: false },
+  { name: "exitPermitNumber", definition: "VARCHAR(100) NULL", core: false },
+  { name: "loadedPalletsCount", definition: "INT NULL", core: false },
+  { name: "weighbridgeNet", definition: "INT NULL", core: false },
+  { name: "securitySealNumber", definition: "VARCHAR(100) NULL", core: false },
+  { name: "packagingType", definition: "VARCHAR(50) NULL", core: false, strictMigration: true },
+  { name: "warehouseDiscrepancy", definition: "LONGTEXT NULL", core: false, strictMigration: true },
+  { name: "securityDetained", definition: "LONGTEXT NULL", core: false, strictMigration: true },
+  { name: "recentlyEditedNotice", definition: "TEXT NULL", core: false, strictMigration: true }
+];
+
+export type Sec011OrderColumnName =
+  | "packagingType"
+  | "warehouseDiscrepancy"
+  | "securityDetained"
+  | "recentlyEditedNotice";
+
+/** Builds the orders CREATE TABLE statement from ORDERS_COLUMN_DEFS. */
+export function buildOrdersCreateTableSql(): string {
+  const columnLines = ORDERS_COLUMN_DEFS.map((col) => `        ${col.name} ${col.definition}`);
+  return [
+    "",
+    "      CREATE TABLE IF NOT EXISTS orders (",
+    columnLines.join(",\n"),
+    "      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
+    "    "
+  ].join("\n");
+}
+
+/**
  * Strict migration helper for SEC-011 order columns.
  * Unlike the legacy helper, SQL errors are deliberately propagated.
+ * Definitions come from ORDERS_COLUMN_DEFS (strictMigration entries).
  */
 async function ensureSec011OrderColumnExists(
   db: mysql.Pool,
-  columnName: "packagingType" | "warehouseDiscrepancy" | "securityDetained" | "recentlyEditedNotice"
+  columnName: Sec011OrderColumnName
 ) {
-  const definitions = {
-    packagingType: "VARCHAR(50) NULL",
-    warehouseDiscrepancy: "LONGTEXT NULL",
-    securityDetained: "LONGTEXT NULL",
-    recentlyEditedNotice: "TEXT NULL"
-  } as const;
+  const def = ORDERS_COLUMN_DEFS.find(
+    (col) => col.name === columnName && col.strictMigration === true
+  );
+  if (!def) {
+    throw new Error(`[SEC-011 Migration] No strict definition for orders.${columnName} in ORDERS_COLUMN_DEFS`);
+  }
 
   const [columns] = await db.query(
     "SHOW COLUMNS FROM orders LIKE ?",
@@ -1957,7 +2040,7 @@ async function ensureSec011OrderColumnExists(
   if ((columns as any[]).length === 0) {
     console.log(`🔧 [SEC-011 Migration] Adding orders.${columnName}...`);
     await db.query(
-      `ALTER TABLE orders ADD COLUMN ${columnName} ${definitions[columnName]}`
+      `ALTER TABLE orders ADD COLUMN ${columnName} ${def.definition}`
     );
     console.log(`✅ [SEC-011 Migration] Added orders.${columnName}.`);
   }
@@ -2061,35 +2144,8 @@ export async function bootstrapDatabase(options: { skipSeed?: boolean } = {}) {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
 
-    // 4. Create Orders Table
-    await db.query(`
-      CREATE TABLE IF NOT EXISTS orders (
-        id VARCHAR(50) PRIMARY KEY,
-        orderNumber VARCHAR(50) NOT NULL UNIQUE,
-        customerName VARCHAR(150) NOT NULL,
-        agentCode VARCHAR(50) NOT NULL,
-        productId VARCHAR(50) NOT NULL,
-        productName VARCHAR(150) NOT NULL,
-        quantity INT NOT NULL,
-        unit VARCHAR(50) NOT NULL,
-        destinationCity VARCHAR(100) NOT NULL,
-        exactAddress TEXT,
-        phoneNumber VARCHAR(20) NOT NULL,
-        buyerName VARCHAR(255) NULL,
-        notes TEXT,
-        createdAt VARCHAR(50) NOT NULL,
-        sentToFactoryAt VARCHAR(50) NULL,
-        status VARCHAR(50) NOT NULL,
-        priorityIndex INT DEFAULT 0,
-        rejectionReason TEXT,
-        vehicleType VARCHAR(100) NULL,
-        driverName VARCHAR(100) NULL,
-        driverPhone VARCHAR(20) NULL,
-        licensePlate VARCHAR(50) NULL,
-        shippingAgency VARCHAR(150) NULL,
-        estimatedArrival VARCHAR(100) NULL
-      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-    `);
+    // 4. Create Orders Table (R-03: generated from ORDERS_COLUMN_DEFS)
+    await db.query(buildOrdersCreateTableSql());
 
     // 5. Create Order History Table for audit trail
     await db.query(`
@@ -2196,39 +2252,17 @@ export async function bootstrapDatabase(options: { skipSeed?: boolean } = {}) {
       await db.query("ALTER TABLE agents MODIFY COLUMN area LONGTEXT NULL");
     } catch (aErr: any) {}
 
-    await ensureColumnExists(db, "orders", "sentToFactoryAt", "VARCHAR(50) NULL");
-    await ensureColumnExists(db, "orders", "priorityIndex", "INT DEFAULT 0");
-    await ensureColumnExists(db, "orders", "rejectionReason", "TEXT");
-    await ensureColumnExists(db, "orders", "vehicleType", "VARCHAR(100) NULL");
-    await ensureColumnExists(db, "orders", "driverName", "VARCHAR(100) NULL");
-    await ensureColumnExists(db, "orders", "driverPhone", "VARCHAR(20) NULL");
-    await ensureColumnExists(db, "orders", "licensePlate", "VARCHAR(50) NULL");
-    await ensureColumnExists(db, "orders", "shippingAgency", "VARCHAR(150) NULL");
-    await ensureColumnExists(db, "orders", "estimatedArrival", "VARCHAR(100) NULL");
-    await ensureColumnExists(db, "orders", "itemsJson", "TEXT NULL");
-    await ensureColumnExists(db, "orders", "paymentTrackingCode", "VARCHAR(150) NULL");
-    await ensureColumnExists(db, "orders", "paymentReceiptUrl", "LONGTEXT NULL");
-    await ensureColumnExists(db, "orders", "paymentReceiptName", "VARCHAR(255) NULL");
-    await ensureColumnExists(db, "orders", "buyerName", "VARCHAR(255) NULL");
-    await ensureColumnExists(db, "orders", "billOfLadingNumber", "VARCHAR(100) NULL");
-    await ensureColumnExists(db, "orders", "shippingCompanyId", "VARCHAR(150) NULL");
-    await ensureColumnExists(db, "orders", "isExportOrder", "TINYINT(1) DEFAULT 0");
-    await ensureColumnExists(db, "orders", "destinationCountry", "VARCHAR(100) NULL");
-    await ensureColumnExists(db, "orders", "deliveryLocationUrl", "TEXT NULL");
-    await ensureColumnExists(db, "orders", "hasPendingEdit", "TINYINT(1) DEFAULT 0");
-    await ensureColumnExists(db, "orders", "pendingEditData", "TEXT NULL");
-    await ensureColumnExists(db, "orders", "warehouseDetails", "LONGTEXT NULL");
-    await ensureColumnExists(db, "orders", "securityGateDetails", "LONGTEXT NULL");
-    await ensureColumnExists(db, "orders", "exitPermitNumber", "VARCHAR(100) NULL");
-    await ensureColumnExists(db, "orders", "loadedPalletsCount", "INT NULL");
-    await ensureColumnExists(db, "orders", "weighbridgeNet", "INT NULL");
-    await ensureColumnExists(db, "orders", "securitySealNumber", "VARCHAR(100) NULL");
-
-    // SEC-011 columns: strict migration so SQL errors propagate to bootstrap.
-    await ensureSec011OrderColumnExists(db, "packagingType");
-    await ensureSec011OrderColumnExists(db, "warehouseDiscrepancy");
-    await ensureSec011OrderColumnExists(db, "securityDetained");
-    await ensureSec011OrderColumnExists(db, "recentlyEditedNotice");
+    // R-03: orders migration driven by ORDERS_COLUMN_DEFS (non-core columns, physical order).
+    // Legacy columns keep lenient error handling; SEC-011 columns stay strict so SQL errors
+    // propagate to bootstrap. Strict columns are last in the list, as before.
+    for (const col of ORDERS_COLUMN_DEFS) {
+      if (col.core) continue;
+      if (col.strictMigration) {
+        await ensureSec011OrderColumnExists(db, col.name as Sec011OrderColumnName);
+      } else {
+        await ensureColumnExists(db, "orders", col.name, col.definition);
+      }
+    }
 
     // products primaryUnit, secondaryUnit, conversionRatio, defaultQuantity, imageUrl
     await ensureColumnExists(db, "products", "primaryUnit", "VARCHAR(50) NULL");
