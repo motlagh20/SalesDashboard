@@ -651,6 +651,7 @@ function executeQuery(sql: string, values: any[] = []): any {
             (u.phoneNumber && String(u.phoneNumber).trim().toLowerCase() === term) ||
             (u.email && String(u.email).trim().toLowerCase() === term) ||
             (u.agentCode && String(u.agentCode).trim().toLowerCase() === term) ||
+            (u.shippingCompanyId && String(u.shippingCompanyId).trim().toLowerCase() === term) ||
             (u.id && String(u.id).trim().toLowerCase() === term)
           );
         });

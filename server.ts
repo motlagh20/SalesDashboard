@@ -1661,7 +1661,27 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       if (Number((toggleResult as any)?.affectedRows ?? 0) === 0) {
         return sendApiError(res, 404, "نمایندگی‌ای با این شناسه یافت نشد.");
       }
-      
+
+      // Keep the linked representative account(s) in sync with the agent's new enabled
+      // state — same contract as PUT /api/agents/:id, which syncs app_users.isEnabled for
+      // the agent's agentCode. authenticate() re-checks isEnabled from the DB on every
+      // request, so a disabled agency's representatives are blocked immediately.
+      try {
+        const [toggledAgentRows] = await db.query("SELECT agentCode, isEnabled FROM agents WHERE id = ?", [safeId]) as any[];
+        const toggledAgent = Array.isArray(toggledAgentRows) ? toggledAgentRows[0] : undefined;
+        const toggledAgentCode = toggledAgent?.agentCode ? String(toggledAgent.agentCode).trim() : "";
+        const toggledAgentEnabled = toggledAgent && (toggledAgent.isEnabled === true || Number(toggledAgent.isEnabled) === 1) ? 1 : 0;
+        if (toggledAgent && toggledAgentCode) {
+          const [linkedUsers] = await db.query("SELECT id FROM app_users WHERE agentCode = ?", [toggledAgentCode]) as any[];
+          for (const linkedUser of (Array.isArray(linkedUsers) ? linkedUsers : [])) {
+            if (!linkedUser?.id) continue;
+            await db.query("UPDATE app_users SET isEnabled = ? WHERE id = ?", [toggledAgentEnabled, linkedUser.id]);
+          }
+        }
+      } catch (uErr) {
+        console.warn("Could not sync user for toggled agent:", uErr);
+      }
+
       const redis = getRedisClient();
       await invalidateScopedRedisCache(redis, CACHE_KEY_AGENTS);
       clearAllRouteCaches();
@@ -1954,7 +1974,25 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       if (Number((toggleResult as any)?.affectedRows ?? 0) === 0) {
         return sendApiError(res, 404, "شرکت باربری‌ای با این شناسه یافت نشد.");
       }
-      
+
+      // Keep the linked shipping-company account(s) in sync with the company's new
+      // enabled state — same contract as PUT /api/shipping-companies/:id, which syncs
+      // app_users.isEnabled for its shippingCompanyId.
+      try {
+        const [toggledScRows] = await db.query("SELECT isEnabled FROM shipping_companies WHERE id = ?", [safeId]) as any[];
+        const toggledSc = Array.isArray(toggledScRows) ? toggledScRows[0] : undefined;
+        const toggledScEnabled = toggledSc && (toggledSc.isEnabled === true || Number(toggledSc.isEnabled) === 1) ? 1 : 0;
+        if (toggledSc) {
+          const [linkedUsers] = await db.query("SELECT id FROM app_users WHERE shippingCompanyId = ?", [safeId]) as any[];
+          for (const linkedUser of (Array.isArray(linkedUsers) ? linkedUsers : [])) {
+            if (!linkedUser?.id) continue;
+            await db.query("UPDATE app_users SET isEnabled = ? WHERE id = ?", [toggledScEnabled, linkedUser.id]);
+          }
+        }
+      } catch (uErr) {
+        console.warn("Could not sync user for toggled shipping company:", uErr);
+      }
+
       const redis = getRedisClient();
       await invalidateScopedRedisCache(redis, CACHE_KEY_SHIPPING_COMPANIES);
       clearAllRouteCaches();
@@ -2409,9 +2447,14 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       // Non-representative callers may assign an agent; validate it exists in the agents table.
       // AG-0000 is the legacy unassigned sentinel used by the UI and existing data, so it stays allowed.
       if (callerRole !== 'REPRESENTATIVE' && effectiveAgentCode !== 'AG-0000') {
-        const [agentCheckRows] = await db.query("SELECT agentCode FROM agents WHERE agentCode = ?", [effectiveAgentCode]) as any[];
-        if (!Array.isArray(agentCheckRows) || agentCheckRows.length === 0) {
+        const [agentCheckRows] = await db.query("SELECT agentCode, isEnabled FROM agents WHERE agentCode = ?", [effectiveAgentCode]) as any[];
+        const agentCheckRow = Array.isArray(agentCheckRows) ? agentCheckRows[0] : undefined;
+        if (!agentCheckRow) {
           return sendApiError(res, 400, "کد نمایندگی انتخاب‌شده معتبر نیست.");
+        }
+        const agentCheckEnabled = agentCheckRow.isEnabled === true || Number(agentCheckRow.isEnabled) === 1;
+        if (!agentCheckEnabled) {
+          return sendApiError(res, 400, "نمایندگی انتخاب‌شده غیرفعال است و امکان ثبت سفارش برای آن وجود ندارد.");
         }
       }
 

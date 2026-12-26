@@ -2088,5 +2088,111 @@ describe("Order Mutation Broken Object-Level Authorization (BOLA/IDOR) Security 
       assert.equal(validOrder.data.agentCode, "AG-9081");
     });
   });
+
+    describe("PATCH /api/agents/:id/toggle keeps linked app_user isEnabled in sync", () => {
+      it("disables and re-enables the linked representative account with the agent", async () => {
+        const createAgent = await apiRequest("/api/agents", {
+          method: "POST",
+          token: managerToken,
+          body: { id: "ag-tgl-t1", fullName: "نماینده آزمون تغییر وضعیت", agentCode: "AG-TGL-T1", phoneNumber: "09121230021" }
+        });
+        assert.equal(createAgent.status, 201);
+
+        const usersBefore = await apiRequest("/api/users", { token: managerToken });
+        assert.equal(usersBefore.status, 200);
+        const linkedUser = (usersBefore.data as any[]).find((u: any) => u.agentCode === "AG-TGL-T1");
+        assert.ok(linkedUser, "Agent creation must auto-create a linked app_user");
+        assert.equal(linkedUser.isEnabled, true, "Linked user must start enabled");
+
+        const toggleOff = await apiRequest("/api/agents/ag-tgl-t1/toggle", { method: "PATCH", token: managerToken, body: {} });
+        assert.equal(toggleOff.status, 200);
+
+        const usersAfterOff = await apiRequest("/api/users", { token: managerToken });
+        assert.equal(usersAfterOff.status, 200);
+        const userAfterOff = (usersAfterOff.data as any[]).find((u: any) => u.id === linkedUser.id);
+        assert.ok(userAfterOff, "Linked user must still exist after disabling the agent");
+        assert.equal(userAfterOff.isEnabled, false, "Disabling the agent must disable the linked app_user");
+
+        const toggleOn = await apiRequest("/api/agents/ag-tgl-t1/toggle", { method: "PATCH", token: managerToken, body: {} });
+        assert.equal(toggleOn.status, 200);
+
+        const usersAfterOn = await apiRequest("/api/users", { token: managerToken });
+        assert.equal(usersAfterOn.status, 200);
+        const userAfterOn = (usersAfterOn.data as any[]).find((u: any) => u.id === linkedUser.id);
+        assert.equal(userAfterOn.isEnabled, true, "Re-enabling the agent must re-enable the linked app_user");
+      });
+    });
+
+    describe("PATCH /api/shipping-companies/:id/toggle keeps linked app_user isEnabled in sync", () => {
+      it("disables and re-enables the linked shipping company account with the company", async () => {
+        const createSc = await apiRequest("/api/shipping-companies", {
+          method: "POST",
+          token: managerToken,
+          body: { id: "sc-tgl-t1", name: "باربری آزمون تغییر وضعیت", code: "SCTGLT1", phoneNumber: "09121230022" }
+        });
+        assert.equal(createSc.status, 201);
+
+        const usersBefore = await apiRequest("/api/users", { token: managerToken });
+        assert.equal(usersBefore.status, 200);
+        const linkedUser = (usersBefore.data as any[]).find((u: any) => u.shippingCompanyId === "sc-tgl-t1");
+        assert.ok(linkedUser, "Shipping company creation must auto-create a linked app_user");
+        assert.equal(linkedUser.isEnabled, true, "Linked user must start enabled");
+
+        const toggleOff = await apiRequest("/api/shipping-companies/sc-tgl-t1/toggle", { method: "PATCH", token: managerToken, body: {} });
+        assert.equal(toggleOff.status, 200);
+
+        const usersAfterOff = await apiRequest("/api/users", { token: managerToken });
+        assert.equal(usersAfterOff.status, 200);
+        const userAfterOff = (usersAfterOff.data as any[]).find((u: any) => u.id === linkedUser.id);
+        assert.ok(userAfterOff, "Linked user must still exist after disabling the company");
+        assert.equal(userAfterOff.isEnabled, false, "Disabling the company must disable the linked app_user");
+
+        const toggleOn = await apiRequest("/api/shipping-companies/sc-tgl-t1/toggle", { method: "PATCH", token: managerToken, body: {} });
+        assert.equal(toggleOn.status, 200);
+
+        const usersAfterOn = await apiRequest("/api/users", { token: managerToken });
+        assert.equal(usersAfterOn.status, 200);
+        const userAfterOn = (usersAfterOn.data as any[]).find((u: any) => u.id === linkedUser.id);
+        assert.equal(userAfterOn.isEnabled, true, "Re-enabling the company must re-enable the linked app_user");
+      });
+    });
+
+    describe("POST /api/orders rejects orders assigned to a disabled agent", () => {
+      it("rejects a manager order assigned to a disabled agent and accepts it after re-enabling", async () => {
+        const baseOrder = {
+          customerName: "خریدار آزمون نماینده غیرفعال",
+          phoneNumber: "09121110091",
+          destinationCity: "ساری",
+          exactAddress: "خیابان آزمون نماینده غیرفعال، پلاک ۲",
+          productId: "prod-1",
+          productName: "سفال سقف طبرستان (طرح کلاسیک)",
+          quantity: 3,
+          unit: "متر مربع"
+        };
+
+        const createAgent = await apiRequest("/api/agents", {
+          method: "POST",
+          token: managerToken,
+          body: { id: "ag-ord-tgl-t1", fullName: "نماینده آزمون سفارش غیرفعال", agentCode: "AG-ORD-TGL-T1", phoneNumber: "09121230023" }
+        });
+        assert.equal(createAgent.status, 201);
+
+        const enabledAccept = await apiRequest("/api/orders", { method: "POST", token: managerToken, body: Object.assign({}, baseOrder, { agentCode: "AG-ORD-TGL-T1" }) });
+        assert.equal(enabledAccept.status, 201, "Orders for an enabled agent must be accepted");
+
+        const toggleOff = await apiRequest("/api/agents/ag-ord-tgl-t1/toggle", { method: "PATCH", token: managerToken, body: {} });
+        assert.equal(toggleOff.status, 200);
+
+        const disabledReject = await apiRequest("/api/orders", { method: "POST", token: managerToken, body: Object.assign({}, baseOrder, { customerName: "خریدار آزمون نماینده غیرفعال ۲", agentCode: "AG-ORD-TGL-T1" }) });
+        assert.equal(disabledReject.status, 400, "Orders for a disabled agent must be rejected");
+
+        const toggleOn = await apiRequest("/api/agents/ag-ord-tgl-t1/toggle", { method: "PATCH", token: managerToken, body: {} });
+        assert.equal(toggleOn.status, 200);
+
+        const reEnabledAccept = await apiRequest("/api/orders", { method: "POST", token: managerToken, body: Object.assign({}, baseOrder, { customerName: "خریدار آزمون نماینده غیرفعال ۳", agentCode: "AG-ORD-TGL-T1" }) });
+        assert.equal(reEnabledAccept.status, 201, "Orders for a re-enabled agent must be accepted again");
+      });
+    });
   });
 });
+
