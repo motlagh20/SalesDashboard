@@ -458,7 +458,9 @@ describe("SEC-009: Comprehensive RBAC, Least Privilege, Scoping & Anti-Leakage S
           loadedPalletsCount: 10,
           actualQuantity: 300,
           packagingType: "PALLET",
-          exitPermitNumber: "WH-SEC009"
+          exitPermitNumber: "WH-SEC009",
+          packageQualityConfirmed: true,
+          strappingConfirmed: true
         }
       });
       assert.equal(whLoad.status, 200);

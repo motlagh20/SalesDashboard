@@ -9,6 +9,7 @@ import { Order, OrderStatus, Product, Agent, ShippingCompany, PermanentDriver, A
 import { parseAndHydrateItemsJson, serializeItemsJson } from '../utils/itemsJsonHelper';
 import PermanentDriversManager from './PermanentDriversManager';
 import CommercialAnalyticsDashboard from './CommercialAnalyticsDashboard';
+import { ManagerOrderWizard } from './RepresentativeDashboard';
 import { BaseDefinitionsDashboard } from './BaseDefinitionsDashboard';
 import { TerritorySelector } from './TerritorySelector';
 import { TerritoryBadgeList } from './TerritoryBadgeList';
@@ -70,7 +71,20 @@ import {
 import { printOrders } from '../utils/printHelper';
 import { toEnglishDigits } from '../utils/numberUtils';
 
+type DiscountMethod = 'NONE' | 'PERCENT' | 'AMOUNT' | 'FINAL';
+
+interface DiscountItemDraft {
+  productId: string;
+  productName: string;
+  quantity: number;
+  unit: string;
+  basePrice: number;
+  discountType: DiscountMethod;
+  discountValue: string;
+}
+
 interface ManagerDashboardProps {
+
   orders: Order[];
   products: Product[];
   agents: Agent[];
@@ -104,8 +118,12 @@ interface ManagerDashboardProps {
   onApproveAllOrders?: (orderIds?: string[]) => void;
   onDispatchAllToFactory?: () => void;
   onSaveLocation?: (orderId: string, deliveryLocationUrl: string) => Promise<void>;
+  onApplyOrderDiscount?: (orderId: string, payload: { reason: string; items: Array<{ discountType: DiscountMethod; discountValue?: number }> }) => Promise<boolean>;
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
   askConfirm: (title: string, message: string, onConfirm: () => void) => void;
+  readOnlyCommercial?: boolean;
+  currentUser?: AppUser;
+  onCreateOrder?: (orderData: Partial<Order>) => Promise<string | null>;
 }
 
 type PanelTab = 'COMMERCIAL_ANALYTICS' | 'APPROVED_PRIORITIES' | 'PENDING_APPROVAL' | 'AGENTS_MGMT' | 'PRODUCTS_MGMT' | 'SHIPPING_MGMT' | 'ARCHIVAL_ORDERS' | 'USERS_MGMT' | 'PARTNERS_MGMT';
@@ -122,6 +140,7 @@ export default function ManagerDashboard({
   onRejectOrder,
   onApproveOrderEdit,
   onRejectOrderEdit,
+  onApplyOrderDiscount,
   onDispatchToFactory,
   onUpdateAllOrders,
   onAddProduct,
@@ -145,7 +164,11 @@ export default function ManagerDashboard({
   onDispatchAllToFactory,
   showToast,
   askConfirm,
+  readOnlyCommercial = false,
+  currentUser,
+  onCreateOrder,
 }: ManagerDashboardProps) {
+  const [creatingOrder, setCreatingOrder] = useState(false);
   // Independent Base Data Page State (صفحه مستقل اطلاعات پایه و دسترسی)
   const isInitialBaseTab = initialTab === 'PRODUCTS_MGMT' || initialTab === 'AGENTS_MGMT' || initialTab === 'SHIPPING_MGMT' || initialTab === 'USERS_MGMT' || initialTab === 'PARTNERS_MGMT';
   const [isBaseDataPage, setIsBaseDataPage] = useState<boolean>(isInitialBaseTab);
@@ -173,6 +196,105 @@ export default function ManagerDashboard({
   const [selectedOrderForHistory, setSelectedOrderForHistory] = useState<Order | null>(null);
   const [reviewingEditOrder, setReviewingEditOrder] = useState<Order | null>(null);
   const [viewReceiptModalUrl, setViewReceiptModalUrl] = useState<{ url: string; name: string } | null>(null);
+  const [discountOrder, setDiscountOrder] = useState<Order | null>(null);
+  const [discountReason, setDiscountReason] = useState('');
+  const [discountItems, setDiscountItems] = useState<DiscountItemDraft[]>([]);
+  const [isSubmittingDiscount, setIsSubmittingDiscount] = useState(false);
+
+  const computeDiscountPreview = (item: DiscountItemDraft): { finalPrice: number; valid: boolean; error?: string } => {
+    const base = Number(item.basePrice) || 0;
+    if (item.discountType === 'NONE') return { finalPrice: base, valid: true };
+    const normalized = toEnglishDigits(item.discountValue).replace(/,/g, '').trim();
+    const val = Number(normalized);
+    if (!normalized || !Number.isFinite(val)) return { finalPrice: base, valid: false, error: 'مقدار را وارد کنید' };
+    if (item.discountType === 'PERCENT') {
+      if (val <= 0 || val >= 100) return { finalPrice: base, valid: false, error: 'درصد باید بین ۰ و ۱۰۰ باشد' };
+      return { finalPrice: Math.round((base * (1 - val / 100) + Number.EPSILON) * 100) / 100, valid: true };
+    }
+    if (item.discountType === 'AMOUNT') {
+      if (val <= 0 || val >= base) return { finalPrice: base, valid: false, error: 'مبلغ باید کمتر از قیمت پایه باشد' };
+      return { finalPrice: Math.round((base - val + Number.EPSILON) * 100) / 100, valid: true };
+    }
+    if (val <= 0 || val > base) return { finalPrice: base, valid: false, error: 'قیمت نهایی نامعتبر است' };
+    return { finalPrice: Math.round((val + Number.EPSILON) * 100) / 100, valid: true };
+  };
+
+  const openDiscountModal = (order: Order) => {
+    if (!onApplyOrderDiscount) {
+      showToast('امکان اعمال تخفیف در این نسخه فعال نیست.', 'error');
+      return;
+    }
+    const hydrated = parseAndHydrateItemsJson(order.itemsJson, products);
+    let rawItems: any[] = [];
+    try {
+      const parsedRaw = typeof order.itemsJson === 'string' && order.itemsJson.trim() ? JSON.parse(order.itemsJson) : [];
+      rawItems = Array.isArray(parsedRaw) ? parsedRaw : [parsedRaw];
+    } catch {
+      rawItems = [];
+    }
+    let drafts: DiscountItemDraft[] = [];
+    if (hydrated.length > 0) {
+      drafts = hydrated.map((it, idx) => {
+        const prod = products.find(p => p.id === it.productId);
+        const raw = rawItems[idx] || {};
+        const base = Number(raw.bp ?? prod?.pricePerUnit ?? it.pricePerUnit ?? 0);
+        const type: DiscountMethod = raw.dt === 'PERCENT' || raw.dt === 'AMOUNT' || raw.dt === 'FINAL' ? raw.dt : 'NONE';
+        return {
+          productId: it.productId,
+          productName: it.productName || prod?.name || 'محصول',
+          quantity: Number(it.quantity) || 0,
+          unit: it.unit || prod?.unit || order.unit || '',
+          basePrice: base,
+          discountType: type,
+          discountValue: type === 'NONE' ? '' : String(raw.dv ?? '')
+        };
+      });
+    } else {
+      const prod = products.find(p => p.id === order.productId);
+      drafts = [{
+        productId: order.productId || '',
+        productName: order.productName || prod?.name || 'محصول',
+        quantity: Number(order.quantity) || 0,
+        unit: prod?.unit || order.unit || '',
+        basePrice: Number(prod?.pricePerUnit || 0),
+        discountType: 'NONE',
+        discountValue: ''
+      }];
+    }
+    setDiscountOrder(order);
+    setDiscountReason('');
+    setDiscountItems(drafts);
+  };
+
+  const handleDiscountSubmit = async () => {
+    if (!discountOrder || !onApplyOrderDiscount) return;
+    const reason = discountReason.trim();
+    if (!reason) {
+      showToast('وارد کردن دلیل تخفیف الزامی است.', 'error');
+      return;
+    }
+    for (const item of discountItems) {
+      const preview = computeDiscountPreview(item);
+      if (!preview.valid) {
+        showToast(`مقدار تخفیف «${item.productName}» نامعتبر است: ${preview.error}`, 'error');
+        return;
+      }
+    }
+    setIsSubmittingDiscount(true);
+    const ok = await onApplyOrderDiscount(discountOrder.id, {
+      reason,
+      items: discountItems.map(item => ({
+        discountType: item.discountType,
+        discountValue: item.discountType === 'NONE' ? undefined : Number(toEnglishDigits(item.discountValue).replace(/,/g, '').trim())
+      }))
+    });
+    setIsSubmittingDiscount(false);
+    if (ok) {
+      setDiscountOrder(null);
+      setDiscountReason('');
+      setDiscountItems([]);
+    }
+  };
   
   // Search state
   const [searchQuery, setSearchQuery] = useState('');
@@ -1111,6 +1233,7 @@ export default function ManagerDashboard({
         onDeleteShippingCompany={onDeleteShippingCompany}
         showToast={showToast}
         askConfirm={askConfirm}
+        readOnlyCommercial={readOnlyCommercial}
       />
     );
   }
@@ -1124,6 +1247,36 @@ export default function ManagerDashboard({
       */}
       <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-3 md:p-4 space-y-3" id="manager-control-hub">
         
+        {!readOnlyCommercial && currentUser?.role === 'SALES_MANAGER' && onCreateOrder && (
+          <>
+            <button
+              id="manager-order-entry"
+              type="button"
+              onClick={() => setCreatingOrder(true)}
+              className="flex items-center justify-center gap-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 px-4 py-2 text-sm font-black text-white cursor-pointer"
+            >
+              <PlusCircle className="w-5 h-5" />
+              ثبت سفارش جدید
+            </button>
+            {creatingOrder && (
+              <ManagerOrderWizard
+                currentUser={currentUser}
+                products={products}
+                agents={agents}
+                onCreateOrder={onCreateOrder}
+                showToast={showToast}
+                onClose={(createdId) => {
+                  setCreatingOrder(false);
+                  if (createdId) {
+                    setSearchQuery('');
+                    setActiveTab('PENDING_APPROVAL');
+                  }
+                }}
+              />
+            )}
+          </>
+        )}
+
         {/* Top Header Row: Unified Navigation Tabs & Base Data Action */}
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           
@@ -1296,6 +1449,7 @@ export default function ManagerDashboard({
             onDispatchToFactory={onDispatchToFactory}
             showToast={showToast}
             askConfirm={askConfirm}
+            readOnly={readOnlyCommercial}
           />
         )}
 
@@ -1310,7 +1464,7 @@ export default function ManagerDashboard({
             </div>
 
             {/* Batch Selection Control Bar */}
-            {visibleOrders.length > 0 && (
+            {!readOnlyCommercial && visibleOrders.length > 0 && (
               <div className="bg-slate-900 text-white rounded-xl p-3.5 md:p-4 border border-slate-800 shadow-md flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-3">
                   <button
@@ -1387,13 +1541,15 @@ export default function ManagerDashboard({
                 >
                   <div className="flex items-center justify-between flex-wrap gap-2 pb-3 border-b border-rose-100/30">
                     <div className="flex items-center gap-2.5">
-                      <input
-                        type="checkbox"
-                        checked={selectedOrderIds.includes(order.id)}
-                        onChange={() => toggleSelectOrder(order.id)}
-                        className="w-5 h-5 accent-amber-500 rounded cursor-pointer shrink-0"
-                        title="انتخاب این سفارش جهت تایید یا چاپ دسته‌جمعی"
-                      />
+                      {!readOnlyCommercial && (
+                        <input
+                          type="checkbox"
+                          checked={selectedOrderIds.includes(order.id)}
+                          onChange={() => toggleSelectOrder(order.id)}
+                          className="w-5 h-5 accent-amber-500 rounded cursor-pointer shrink-0"
+                          title="انتخاب این سفارش جهت تایید یا چاپ دسته‌جمعی"
+                        />
+                      )}
                       <strong className="text-slate-800 text-sm">{order.customerName}</strong>
                       <span className="text-[10px] bg-slate-100 text-slate-500 font-mono py-0.5 px-2 rounded">کد نماینده: {order.agentCode}</span>
                       {order.buyerName && (
@@ -1696,48 +1852,63 @@ export default function ManagerDashboard({
                       <span>چاپ سفارش</span>
                     </button>
 
-                    {rejectionInputId !== order.id ? (
-                      <button
-                        onClick={() => setRejectionInputId(order.id)}
-                        className="bg-rose-50 hover:bg-rose-100 text-rose-700 py-1.5 px-3.5 rounded-lg text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5"
-                      >
-                        <XCircle className="w-3.5 h-3.5" />
-                        <span>رد سفارش</span>
-                      </button>
-                    ) : (
-                      <div className="flex items-center gap-2 bg-rose-50 p-1.5 rounded-lg border border-rose-200">
-                        <input
-                          type="text"
-                          placeholder="علت رد سفارش..."
-                          value={rejectionReason}
-                          onChange={(e) => setRejectionReason(e.target.value)}
-                          className="bg-white border border-rose-200 rounded px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-rose-500 font-sans"
-                        />
-                        <button
-                          onClick={() => handleRejectSubmit(order.id)}
-                          className="bg-rose-600 hover:bg-rose-700 text-white rounded py-1 px-2.5 text-xs font-bold cursor-pointer"
-                        >
-                          تایید لغو
-                        </button>
-                        <button
-                          onClick={() => {
-                            setRejectionInputId(null);
-                            setRejectionReason('');
-                          }}
-                          className="text-slate-400 hover:text-slate-600 text-xs p-1"
-                        >
-                          انصراف
-                        </button>
-                      </div>
-                    )}
+                    {!readOnlyCommercial && (
+                      <>
+                        {onApplyOrderDiscount && !order.hasPendingEdit && (
+                          <button
+                            type="button"
+                            onClick={() => openDiscountModal(order)}
+                            className="bg-amber-100 hover:bg-amber-200 text-amber-800 border border-amber-300 py-1.5 px-3 rounded-lg text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5"
+                            title="اعمال تخفیف موردی روی این سفارش"
+                          >
+                            <DollarSign className="w-3.5 h-3.5" />
+                            <span>تخفیف موردی</span>
+                          </button>
+                        )}
+                        {rejectionInputId !== order.id ? (
+                          <button
+                            onClick={() => setRejectionInputId(order.id)}
+                            className="bg-rose-50 hover:bg-rose-100 text-rose-700 py-1.5 px-3.5 rounded-lg text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5"
+                          >
+                            <XCircle className="w-3.5 h-3.5" />
+                            <span>رد سفارش</span>
+                          </button>
+                        ) : (
+                          <div className="flex items-center gap-2 bg-rose-50 p-1.5 rounded-lg border border-rose-200">
+                            <input
+                              type="text"
+                              placeholder="علت رد سفارش..."
+                              value={rejectionReason}
+                              onChange={(e) => setRejectionReason(e.target.value)}
+                              className="bg-white border border-rose-200 rounded px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-rose-500 font-sans"
+                            />
+                            <button
+                              onClick={() => handleRejectSubmit(order.id)}
+                              className="bg-rose-600 hover:bg-rose-700 text-white rounded py-1 px-2.5 text-xs font-bold cursor-pointer"
+                            >
+                              تایید لغو
+                            </button>
+                            <button
+                              onClick={() => {
+                                setRejectionInputId(null);
+                                setRejectionReason('');
+                              }}
+                              className="text-slate-400 hover:text-slate-600 text-xs p-1"
+                            >
+                              انصراف
+                            </button>
+                          </div>
+                        )}
 
-                    <button
-                      onClick={() => onApproveOrder(order.id)}
-                      className="bg-emerald-600 hover:bg-emerald-700 text-white py-1.5 px-4 rounded-lg text-xs font-bold cursor-pointer flex items-center gap-1.5"
-                    >
-                      <CheckCircle className="w-3.5 h-3.5" />
-                      <span>تأیید سفارش و انتقال به خط صف</span>
-                    </button>
+                        <button
+                          onClick={() => onApproveOrder(order.id)}
+                          className="bg-emerald-600 hover:bg-emerald-700 text-white py-1.5 px-4 rounded-lg text-xs font-bold cursor-pointer flex items-center gap-1.5"
+                        >
+                          <CheckCircle className="w-3.5 h-3.5" />
+                          <span>تأیید سفارش و انتقال به خط صف</span>
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
               ))
@@ -1772,24 +1943,26 @@ export default function ManagerDashboard({
                       <span>چاپ دسته‌جمعی صف</span>
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        askConfirm(
-                          'ارسال نهایی و دسته‌جمعی به کارخانه',
-                          'آیا مایلید تمامی سفارشات تأیید شده حاضر در صف را به خط تولید و فروش کارخانه ارسال نمایید؟ همچنین فایل PDF رسمی کلیه سفارشات صادر و چاپ خواهد شد.',
-                          () => {
-                            printOrders(visibleOrders, products, agents);
-                            showToast('📥 سند رسمی و PDF کلیه سفارشات صادر شد.', 'success');
-                            onDispatchAllToFactory();
-                          }
-                        );
-                      }}
-                      className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-3.5 rounded-lg text-xs cursor-pointer transition-colors flex items-center justify-center gap-1.5 shadow-sm"
-                    >
-                      <Navigation className="w-4 h-4" />
-                      <span>ارسال همه به کارخانه</span>
-                    </button>
+                    {!readOnlyCommercial && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          askConfirm(
+                            'ارسال نهایی و دسته‌جمعی به کارخانه',
+                            'آیا مایلید تمامی سفارشات تأیید شده حاضر در صف را به خط تولید و فروش کارخانه ارسال نمایید؟ همچنین فایل PDF رسمی کلیه سفارشات صادر و چاپ خواهد شد.',
+                            () => {
+                              printOrders(visibleOrders, products, agents);
+                              showToast('📥 سند رسمی و PDF کلیه سفارشات صادر شد.', 'success');
+                              onDispatchAllToFactory();
+                            }
+                          );
+                        }}
+                        className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-3.5 rounded-lg text-xs cursor-pointer transition-colors flex items-center justify-center gap-1.5 shadow-sm"
+                      >
+                        <Navigation className="w-4 h-4" />
+                        <span>ارسال همه به کارخانه</span>
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -1900,25 +2073,38 @@ export default function ManagerDashboard({
                     <div className="flex items-center justify-end gap-2.5 pt-3 md:pt-0 border-t md:border-t-0 border-slate-100">
                       
                       {/* Priority shufflers */}
-                      <div className="flex gap-1">
-                        <button
-                          onClick={() => movePriority(idx, 'UP')}
-                          disabled={idx === 0}
-                          className="p-1.5 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded text-slate-600 disabled:opacity-30 disabled:hover:bg-slate-100 cursor-pointer"
-                          title="انتقال به اولویت بالاتر ⬆️"
-                        >
-                          <MoveUp className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => movePriority(idx, 'DOWN')}
-                          disabled={idx === visibleOrders.length - 1}
-                          className="p-1.5 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded text-slate-600 disabled:opacity-30 disabled:hover:bg-slate-100 cursor-pointer"
-                          title="انتقال به اولویت پایین‌تر ⬇️"
-                        >
-                          <MoveDown className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                      {!readOnlyCommercial && order.status === 'APPROVED_BY_SALES' && (
+                        <div className="flex gap-1">
+                          <button
+                            onClick={() => movePriority(idx, 'UP')}
+                            disabled={idx === 0}
+                            className="p-1.5 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded text-slate-600 disabled:opacity-30 disabled:hover:bg-slate-100 cursor-pointer"
+                            title="انتقال به اولویت بالاتر ⬆️"
+                          >
+                            <MoveUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            onClick={() => movePriority(idx, 'DOWN')}
+                            disabled={idx === visibleOrders.length - 1}
+                            className="p-1.5 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded text-slate-600 disabled:opacity-30 disabled:hover:bg-slate-100 cursor-pointer"
+                            title="انتقال به اولویت پایین‌تر ⬇️"
+                          >
+                            <MoveDown className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
 
+                      {!readOnlyCommercial && onApplyOrderDiscount && !order.hasPendingEdit && (
+                        <button
+                          type="button"
+                          onClick={() => openDiscountModal(order)}
+                          className="bg-amber-100 hover:bg-amber-200 text-amber-800 border border-amber-300 py-1.5 px-2.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1"
+                          title="اعمال تخفیف موردی روی این سفارش"
+                        >
+                          <DollarSign className="w-3.5 h-3.5" />
+                          <span>تخفیف موردی</span>
+                        </button>
+                      )}
                       {/* Print single order document */}
                       <button
                         type="button"
@@ -1934,18 +2120,20 @@ export default function ManagerDashboard({
                       </button>
 
                       {/* Explicit SEND action - moves to factory line */}
-                      <button
-                        onClick={() => {
-                          printOrders([order], products, agents);
-                          showToast('📥 سفارش خروج کالا صادر شد و به صف چاپ ارسال گردید.', 'success');
-                          onDispatchToFactory(order.id);
-                        }}
-                        className="bg-indigo-600 hover:bg-indigo-700 text-white py-1.5 px-3 rounded-lg text-[11px] font-bold cursor-pointer transition-colors flex items-center gap-1 shadow-sm"
-                        title="ارسال نهایی به کارخانه و چاپ اتوماتیک نسخه سفارش"
-                      >
-                        <Navigation className="w-3.5 h-3.5" />
-                        <span>ارسال و چاپ</span>
-                      </button>
+                      {!readOnlyCommercial && (
+                        <button
+                          onClick={() => {
+                            printOrders([order], products, agents);
+                            showToast('📥 سفارش خروج کالا صادر شد و به صف چاپ ارسال گردید.', 'success');
+                            onDispatchToFactory(order.id);
+                          }}
+                          className="bg-indigo-600 hover:bg-indigo-700 text-white py-1.5 px-3 rounded-lg text-[11px] font-bold cursor-pointer transition-colors flex items-center gap-1 shadow-sm"
+                          title="ارسال نهایی به کارخانه و چاپ اتوماتیک نسخه سفارش"
+                        >
+                          <Navigation className="w-3.5 h-3.5" />
+                          <span>ارسال و چاپ</span>
+                        </button>
+                      )}
                     </div>
 
                   </div>
@@ -4251,6 +4439,123 @@ export default function ManagerDashboard({
         </div>
       )}
 
+      {/* Order-Specific Discount Modal (SALES_MANAGER only) */}
+      {discountOrder && (() => {
+        const previews = discountItems.map(item => ({ item, preview: computeDiscountPreview(item) }));
+        const totalBase = discountItems.reduce((sum, it) => sum + ((Number(it.quantity) || 0) * (Number(it.basePrice) || 0)), 0);
+        const totalFinal = previews.reduce((sum, p) => sum + ((Number(p.item.quantity) || 0) * (p.preview.valid ? p.preview.finalPrice : (Number(p.item.basePrice) || 0))), 0);
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-3xl w-full p-4 space-y-3 max-h-[90vh] overflow-y-auto text-right">
+              <div className="flex items-center justify-between border-b border-slate-150 pb-2">
+                <h4 className="font-extrabold text-slate-900 text-xs flex items-center gap-2">
+                  <DollarSign className="w-4 h-4 text-amber-600" />
+                  <span>تخفیف موردی سفارش #{discountOrder.orderNumber} — {discountOrder.customerName}</span>
+                </h4>
+                <button
+                  type="button"
+                  onClick={() => setDiscountOrder(null)}
+                  className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                تخفیف فقط برای همین سفارش اعمال می‌شود و قیمت پایه، نوع و مقدار تخفیف در سابقه سفارش حفظ می‌گردد. تخفیف دائمی مجاز نیست و قیمت نهایی باید بزرگ‌تر از صفر باشد.
+              </p>
+              <div className="space-y-2">
+                {discountItems.map((item, idx) => {
+                  const prev = computeDiscountPreview(item);
+                  return (
+                    <div key={`${item.productId}-${idx}`} className="border border-slate-200 rounded-xl p-3 bg-slate-50/60 space-y-2">
+                      <div className="flex items-center justify-between flex-wrap gap-2">
+                        <span className="text-xs font-bold text-slate-800">{item.productName}</span>
+                        <span className="text-[11px] text-slate-500 font-mono">تعداد: {item.quantity.toLocaleString()} {item.unit}</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 items-end">
+                        <div>
+                          <label className="block text-[10px] text-slate-500 mb-1">قیمت پایه (تومان)</label>
+                          <div className="bg-slate-100 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-700">{item.basePrice.toLocaleString()}</div>
+                        </div>
+                        <div>
+                          <label className="block text-[10px] text-slate-500 mb-1">روش تخفیف</label>
+                          <select
+                            value={item.discountType}
+                            onChange={(e) => setDiscountItems(prevItems => prevItems.map((it, i) => i === idx ? { ...it, discountType: e.target.value as DiscountMethod, discountValue: e.target.value === 'NONE' ? '' : it.discountValue } : it))}
+                            className="w-full bg-white border border-slate-200 rounded-lg px-2 py-1.5 text-xs focus:outline-none focus:border-amber-500"
+                          >
+                            <option value="NONE">بدون تخفیف</option>
+                            <option value="PERCENT">درصدی</option>
+                            <option value="AMOUNT">مبلغ ثابت (هر واحد)</option>
+                            <option value="FINAL">قیمت نهایی اختصاصی</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[10px] text-slate-500 mb-1">
+                            {item.discountType === 'PERCENT' ? 'درصد تخفیف' : item.discountType === 'AMOUNT' ? 'مبلغ تخفیف هر واحد' : item.discountType === 'FINAL' ? 'قیمت نهایی هر واحد' : 'مقدار'}
+                          </label>
+                          <input
+                            type="number"
+                            disabled={item.discountType === 'NONE'}
+                            value={item.discountValue}
+                            onChange={(e) => setDiscountItems(prevItems => prevItems.map((it, i) => i === idx ? { ...it, discountValue: e.target.value } : it))}
+                            className="w-full bg-white border border-slate-200 rounded-lg px-2 py-1.5 text-xs font-mono disabled:bg-slate-100 focus:outline-none focus:border-amber-500"
+                            placeholder={item.discountType === 'PERCENT' ? 'مثلاً 10' : 'مثلاً 50000'}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] text-slate-500 mb-1">قیمت نهایی هر واحد</label>
+                          <div className={`rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold ${prev.valid ? 'bg-emerald-50 border border-emerald-200 text-emerald-800' : 'bg-rose-50 border border-rose-200 text-rose-700'}`}>
+                            {prev.valid ? (prev.finalPrice || 0).toLocaleString() : prev.error}
+                          </div>
+                        </div>
+                      </div>
+                      {item.discountType !== 'NONE' && prev.valid && (
+                        <div className="text-[11px] text-slate-600">
+                          جمع این ردیف: <strong className="font-mono">{((Number(item.quantity) || 0) * prev.finalPrice).toLocaleString()} تومان</strong>
+                          {prev.finalPrice < item.basePrice && (
+                            <span className="mr-2 text-emerald-700">تخفیف هر واحد: {(item.basePrice - prev.finalPrice).toLocaleString()} تومان</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">دلیل تخفیف (الزامی)</label>
+                <textarea
+                  value={discountReason}
+                  onChange={(e) => setDiscountReason(e.target.value)}
+                  rows={2}
+                  maxLength={500}
+                  placeholder="دلیل اعطای تخفیف موردی به این سفارش..."
+                  className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-amber-500"
+                />
+              </div>
+              <div className="flex items-center justify-between flex-wrap gap-2 bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs">
+                <div className="flex items-center gap-4 flex-wrap">
+                  <span>جمع پایه: <strong className="font-mono">{totalBase.toLocaleString()} تومان</strong></span>
+                  <span>جمع پس از تخفیف: <strong className="font-mono text-emerald-700">{totalFinal.toLocaleString()} تومان</strong></span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button type="button" onClick={() => setDiscountOrder(null)} className="bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold py-2 px-4 rounded-xl text-xs cursor-pointer">انصراف</button>
+                  <button
+                    type="button"
+                    onClick={handleDiscountSubmit}
+                    disabled={isSubmittingDiscount || discountItems.some(it => !computeDiscountPreview(it).valid)}
+                    className="bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-bold py-2 px-4 rounded-xl text-xs cursor-pointer flex items-center gap-1.5"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>{isSubmittingDiscount ? 'در حال اعمال...' : 'اعمال تخفیف'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Review Edit Comparison Modal */}
       {reviewingEditOrder && (() => {
         const pendingData = (() => {
@@ -4787,25 +5092,27 @@ export default function ManagerDashboard({
 
               {/* Actions Footer */}
               <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 border-t border-slate-200">
-                <button
-                  type="button"
-                  onClick={() => {
-                    askConfirm(
-                      'عدم موافقت با ویرایش سفارش',
-                      `آیا از رد درخواست ویرایش سفارش #${reviewingEditOrder.orderNumber} اطمینان دارید؟ فاکتور قبلی بدون تغییر باقی خواهد ماند.`,
-                      () => {
-                        if (onRejectOrderEdit) {
-                          onRejectOrderEdit(reviewingEditOrder.id);
-                          setReviewingEditOrder(null);
+                {!readOnlyCommercial && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      askConfirm(
+                        'عدم موافقت با ویرایش سفارش',
+                        `آیا از رد درخواست ویرایش سفارش #${reviewingEditOrder.orderNumber} اطمینان دارید؟ فاکتور قبلی بدون تغییر باقی خواهد ماند.`,
+                        () => {
+                          if (onRejectOrderEdit) {
+                            onRejectOrderEdit(reviewingEditOrder.id);
+                            setReviewingEditOrder(null);
+                          }
                         }
-                      }
-                    );
-                  }}
-                  className="w-full sm:w-auto px-5 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-black rounded-xl border border-rose-300 transition-colors cursor-pointer flex items-center justify-center gap-1.5 shadow-2xs"
-                >
-                  <XCircle className="w-4 h-4" />
-                  <span>عدم موافقت و رد ویرایش</span>
-                </button>
+                      );
+                    }}
+                    className="w-full sm:w-auto px-5 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-black rounded-xl border border-rose-300 transition-colors cursor-pointer flex items-center justify-center gap-1.5 shadow-2xs"
+                  >
+                    <XCircle className="w-4 h-4" />
+                    <span>عدم موافقت و رد ویرایش</span>
+                  </button>
+                )}
 
                 <div className="flex items-center gap-2.5 w-full sm:w-auto justify-end">
                   <button
@@ -4813,21 +5120,23 @@ export default function ManagerDashboard({
                     onClick={() => setReviewingEditOrder(null)}
                     className="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl cursor-pointer transition-colors"
                   >
-                    انصراف و بستن
+                    {readOnlyCommercial ? 'بستن' : 'انصراف و بستن'}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (onApproveOrderEdit) {
-                        onApproveOrderEdit(reviewingEditOrder.id);
-                        setReviewingEditOrder(null);
-                      }
-                    }}
-                    className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black rounded-xl cursor-pointer flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/30 hover:scale-[1.02] transition-all"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>تایید موافقت و اعمال تغییرات روی فاکتور</span>
-                  </button>
+                  {!readOnlyCommercial && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onApproveOrderEdit) {
+                          onApproveOrderEdit(reviewingEditOrder.id);
+                          setReviewingEditOrder(null);
+                        }
+                      }}
+                      className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black rounded-xl cursor-pointer flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/30 hover:scale-[1.02] transition-all"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>تایید موافقت و اعمال تغییرات روی فاکتور</span>
+                    </button>
+                  )}
                 </div>
               </div>
 

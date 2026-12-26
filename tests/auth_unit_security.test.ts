@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "crypto";
-import { generateToken, verifyToken, hasRole, normalizeRole, JWT_SECRET } from "../server/auth";
+import { generateToken, verifyToken, hasRole, normalizeRole, JWT_SECRET, sanitizeStatusHistoryForRole } from "../server/auth";
 import { createOtp, verifyOtp, deleteOtp, getDevOtp, MAX_OTP_ATTEMPTS } from "../server/otp";
 import { hashPassword, verifyPassword, isDefaultPassword, generateTemporaryPassword, isBcryptHash } from "../server/password";
 import { sanitizeUser, sanitizeUsers } from "../server/sanitizer";
@@ -75,10 +75,12 @@ describe("Authentication & Security Unit Tests", () => {
       assert.equal(normalizeRole("AGENT"), "REPRESENTATIVE");
     });
 
-    it("grants SYSTEM_ADMIN access to all protected actions", () => {
-      assert.equal(hasRole("SYSTEM_ADMIN", ["SALES_MANAGER"]), true);
-      assert.equal(hasRole("ADMIN", ["SALES_MANAGER"]), true);
-      assert.equal(hasRole("SYSTEM_ADMIN", ["FACTORY_TRANSPORT", "PRODUCT_WAREHOUSE"]), true);
+    it("enforces strict role allowlist for SYSTEM_ADMIN without wildcard bypass", () => {
+      assert.equal(hasRole("SYSTEM_ADMIN", ["SYSTEM_ADMIN"]), true);
+      assert.equal(hasRole("ADMIN", ["SYSTEM_ADMIN"]), true);
+      assert.equal(hasRole("SYSTEM_ADMIN", ["SALES_MANAGER"]), false);
+      assert.equal(hasRole("ADMIN", ["SALES_MANAGER"]), false);
+      assert.equal(hasRole("SYSTEM_ADMIN", ["FACTORY_TRANSPORT", "PRODUCT_WAREHOUSE"]), false);
     });
 
     it("prevents lower-privileged roles from accessing restricted operations (Forbidden Access)", () => {
@@ -250,4 +252,33 @@ describe("Authentication & Security Unit Tests", () => {
       assert.ok(!jsonStr.includes("$2b$"), "List JSON must not contain hashes");
     });
   });
+    it("redacts order-specific discount details from statusHistory for operational roles", () => {
+      const history = [
+        {
+          status: "APPROVED_BY_SALES",
+          updatedAt: "2026-12-15T10:00:00.000Z",
+          comment: "اعمال تخفیف موردی توسط مدیر بازرگانی (نام مدیر) — دلیل: قرارداد سالانه — اقلام: p-1: 125000 → 112500"
+        },
+        {
+          status: "APPROVED_BY_SALES",
+          updatedAt: "2026-12-15T11:00:00.000Z",
+          comment: "عدم اعمال/حذف تخفیف موردی توسط مدیر بازرگانی (نام مدیر) — دلیل: لغو تخفیف"
+        }
+      ];
+
+      for (const role of ["FACTORY_TRANSPORT", "SHIPPING_COMPANY", "PRODUCT_WAREHOUSE", "SECURITY_GATE"]) {
+        const clean = sanitizeStatusHistoryForRole(history, role);
+        assert.equal(clean.length, 2);
+        const serialized = JSON.stringify(clean);
+        assert.ok(!serialized.includes("قرارداد سالانه"), `discount reason must not leak to ${role}`);
+        assert.ok(!serialized.includes("نام مدیر"), `manager name must not leak to ${role}`);
+        assert.ok(!serialized.includes("112500") && !serialized.includes("125000"), `discount amounts must not leak to ${role}`);
+        assert.ok(clean.every(entry => entry.comment === "بروزرسانی مالی سفارش"), `comment must be redacted for ${role}`);
+      }
+
+      for (const role of ["SALES_MANAGER", "REPRESENTATIVE", "SYSTEM_ADMIN"]) {
+        const untouched = sanitizeStatusHistoryForRole(history, role);
+        assert.ok(JSON.stringify(untouched).includes("قرارداد سالانه"), `authorized role ${role} must retain discount history`);
+      }
+    });
 });

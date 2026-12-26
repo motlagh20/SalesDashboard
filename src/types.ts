@@ -35,6 +35,7 @@ export interface WarehouseDetails {
   warehouseNotes?: string;           // توضیحات و ملاحظات انبار
   productionBatch?: string;          // شماره ردیف / لات تولید
   packageQualityConfirmed?: boolean; // تایید سلامت بسته‌بندی و چیدمان بار
+  strappingConfirmed?: boolean; // تایید تسمه‌کشی استاندارد بار
 }
 
 export interface SecurityGateDetails {

@@ -27,6 +27,7 @@ import {
   CheckCircle2
 } from 'lucide-react';
 import { Agent, Product, ShippingCompany, UserRole, TerritoryAssignment, EmailSettings, EmailProviderType } from '../types';
+import { generateClientTempPassword } from '../utils/tempPassword';
 import { TerritorySelector } from './TerritorySelector';
 import { TerritoryBadgeList } from './TerritoryBadgeList';
 import { formatTerritoriesSummary, parseTerritoriesFromArea, normalizeProvinceName } from '../data/iranLocations';
@@ -62,6 +63,7 @@ export interface BaseDefinitionsDashboardProps {
   
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
   askConfirm: (title: string, message: string, onConfirm: () => void) => void;
+  readOnlyCommercial?: boolean;
 }
 
 export function BaseDefinitionsDashboard({
@@ -86,6 +88,7 @@ export function BaseDefinitionsDashboard({
   onDeleteShippingCompany,
   showToast,
   askConfirm,
+  readOnlyCommercial = false,
 }: BaseDefinitionsDashboardProps) {
   const [activeTab, setActiveTab] = useState<'AGENTS' | 'USERS' | 'PRODUCTS' | 'SHIPPING' | 'EMAIL_SETTINGS'>(initialSubTab);
 
@@ -96,6 +99,7 @@ export function BaseDefinitionsDashboard({
   // --- USER-FIRST LINKING STATE ---
   const [selectedAgentUserId, setSelectedAgentUserId] = useState('');
   const [selectedSCUserId, setSelectedSCUserId] = useState('');
+  const [editingShippingCompany, setEditingShippingCompany] = useState<ShippingCompany | null>(null);
 
   // --- AGENT STATE ---
   const [editingAgent, setEditingAgent] = useState<Agent | null>(null);
@@ -363,12 +367,11 @@ export function BaseDefinitionsDashboard({
   const [showUserPassword, setShowUserPassword] = useState(false);
 
   const handleGenerateTempPassword = () => {
-    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
-    let randomPart = "";
-    for (let i = 0; i < 6; i++) {
-      randomPart += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
+    if (typeof globalThis.crypto === 'undefined' || typeof globalThis.crypto.getRandomValues !== 'function') {
+      showToast('تولید امن رمز موقت در این مرورگر پشتیبانی نمی‌شود؛ رمز را دستی وارد کنید.', 'error');
+      return;
     }
-    const generated = `Tb9#${randomPart}`;
+    const generated = generateClientTempPassword();
     setNewUserPassword(generated);
     setShowUserPassword(true);
     copyToClipboard(generated, 'رمز عبور موقت ایجاد و در حافظه کپی شد.');
@@ -481,19 +484,27 @@ export function BaseDefinitionsDashboard({
           }
 
           if (payload.role === 'REPRESENTATIVE') {
-            showToast('حساب کاربر نماینده با موفقیت ایجاد گردید. اکنون می‌توانید در تب «نمایندگان فروش»، سایر مشخصات و مناطق را تکمیل نمایید.', 'success');
-            setSelectedAgentUserId(createdUser.id || '');
-            setNewAgentFullName(createdUser.fullName || payload.fullName);
-            setNewAgentPhone(createdUser.phoneNumber || payload.phoneNumber);
-            setNewAgentAlias(`نمایندگی ${createdUser.fullName || payload.fullName}`);
-            setActiveTab('AGENTS');
+            if (readOnlyCommercial) {
+              showToast('حساب کاربر نماینده با موفقیت ایجاد گردید.', 'success');
+            } else {
+              showToast('حساب کاربر نماینده با موفقیت ایجاد گردید. اکنون می‌توانید در تب «نمایندگان فروش»، سایر مشخصات و مناطق را تکمیل نمایید.', 'success');
+              setSelectedAgentUserId(createdUser.id || '');
+              setNewAgentFullName(createdUser.fullName || payload.fullName);
+              setNewAgentPhone(createdUser.phoneNumber || payload.phoneNumber);
+              setNewAgentAlias(`نمایندگی ${createdUser.fullName || payload.fullName}`);
+              setActiveTab('AGENTS');
+            }
           } else if (payload.role === 'SHIPPING_COMPANY') {
-            showToast('حساب کاربر باربری با موفقیت ایجاد گردید. اکنون می‌توانید در تب «شرکت‌های حمل»، کد ترابری و پایانه را ثبت نمایید.', 'success');
-            setSelectedSCUserId(createdUser.id || '');
-            setNewSCName(createdUser.fullName || payload.fullName);
-            setNewSCPhone(createdUser.phoneNumber || payload.phoneNumber);
-            setNewSCManager(createdUser.fullName || payload.fullName);
-            setActiveTab('SHIPPING');
+            if (readOnlyCommercial) {
+              showToast('حساب کاربر باربری با موفقیت ایجاد گردید.', 'success');
+            } else {
+              showToast('حساب کاربر باربری با موفقیت ایجاد گردید. اکنون می‌توانید در تب «شرکت‌های حمل»، کد ترابری و پایانه را ثبت نمایید.', 'success');
+              setSelectedSCUserId(createdUser.id || '');
+              setNewSCName(createdUser.fullName || payload.fullName);
+              setNewSCPhone(createdUser.phoneNumber || payload.phoneNumber);
+              setNewSCManager(createdUser.fullName || payload.fullName);
+              setActiveTab('SHIPPING');
+            }
           } else {
             showToast('کاربر جدید با موفقیت ایجاد شد.', 'success');
           }
@@ -632,7 +643,6 @@ export function BaseDefinitionsDashboard({
   };
 
   // --- SHIPPING STATE ---
-  const [editingShippingCompany, setEditingShippingCompany] = useState<ShippingCompany | null>(null);
   const [newSCName, setNewSCName] = useState('');
   const [newSCCode, setNewSCCode] = useState('');
   const [newSCManager, setNewSCManager] = useState('');
@@ -1000,8 +1010,9 @@ export function BaseDefinitionsDashboard({
         {activeTab === 'AGENTS' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 text-right" id="agents-mgmt-panel">
             {/* List */}
-            <div className="lg:col-span-7 space-y-4">
+            <div className={`${readOnlyCommercial ? 'lg:col-span-12' : 'lg:col-span-7'} space-y-4`}>
               <h4 className="font-bold text-slate-800 text-xs flex items-center justify-end gap-1 mb-2">
+                {readOnlyCommercial && <span className="text-[10px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full font-bold">فقط‌خواندنی</span>}
                 <span>فهرست کلیه نمایندگان فعال و غیرفعال</span>
                 <Users className="w-4 h-4 text-slate-500" />
               </h4>
@@ -1059,36 +1070,38 @@ export function BaseDefinitionsDashboard({
                         <p className="text-[10px] text-slate-400 font-mono">📞 تماس: {agent.phoneNumber}</p>
                       </div>
 
-                      <div className="flex items-center justify-end gap-2 border-t sm:border-t-0 border-slate-100 pt-2 sm:pt-0">
-                        <button
-                          onClick={() => startEditingAgent(agent)}
-                          className="bg-slate-100 hover:bg-emerald-100 text-slate-600 hover:text-emerald-700 p-1.5 rounded-lg transition-all cursor-pointer"
-                          title="ویرایش اطلاعات نمایندگی"
-                        >
-                          <Edit className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => onToggleAgent(agent.id)}
-                          className={`text-[10px] py-1 px-2.5 rounded-lg font-bold transition-all cursor-pointer ${
-                            agent.isEnabled 
-                              ? 'bg-rose-50 hover:bg-rose-100 text-rose-700' 
-                              : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800'
-                          }`}
-                        >
-                          {agent.isEnabled ? 'غیرفعال‌سازی' : 'فعال‌سازی'}
-                        </button>
-                        <button
-                          onClick={() => {
-                            askConfirm('حذف نمایندگی', `آیا از حذف نمایندگی «${agent.alias}» اطمینان دارید؟`, () => {
-                              onDeleteAgent(agent.id);
-                            });
-                          }}
-                          className="bg-rose-50 hover:bg-rose-100 text-rose-600 p-1.5 rounded-lg transition-all cursor-pointer"
-                          title="حذف نمایندگی"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                      {!readOnlyCommercial && (
+                        <div className="flex items-center justify-end gap-2 border-t sm:border-t-0 border-slate-100 pt-2 sm:pt-0">
+                          <button
+                            onClick={() => startEditingAgent(agent)}
+                            className="bg-slate-100 hover:bg-emerald-100 text-slate-600 hover:text-emerald-700 p-1.5 rounded-lg transition-all cursor-pointer"
+                            title="ویرایش اطلاعات نمایندگی"
+                          >
+                            <Edit className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            onClick={() => onToggleAgent(agent.id)}
+                            className={`text-[10px] py-1 px-2.5 rounded-lg font-bold transition-all cursor-pointer ${
+                              agent.isEnabled 
+                                ? 'bg-rose-50 hover:bg-rose-100 text-rose-700' 
+                                : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800'
+                            }`}
+                          >
+                            {agent.isEnabled ? 'غیرفعال‌سازی' : 'فعال‌سازی'}
+                          </button>
+                          <button
+                            onClick={() => {
+                              askConfirm('حذف نمایندگی', `آیا از حذف نمایندگی «${agent.alias}» اطمینان دارید؟`, () => {
+                                onDeleteAgent(agent.id);
+                              });
+                            }}
+                            className="bg-rose-50 hover:bg-rose-100 text-rose-600 p-1.5 rounded-lg transition-all cursor-pointer"
+                            title="حذف نمایندگی"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1096,6 +1109,7 @@ export function BaseDefinitionsDashboard({
             </div>
 
             {/* Form */}
+            {!readOnlyCommercial && (
             <div className="lg:col-span-5 bg-slate-50 border border-slate-200 p-5 rounded-2xl space-y-4">
               <div className="flex items-center justify-between border-b border-slate-200 pb-2">
                 <h4 className="font-bold text-slate-800 text-xs">
@@ -1384,6 +1398,7 @@ export function BaseDefinitionsDashboard({
                 </div>
               </form>
             </div>
+            )}
           </div>
         )}
 
@@ -1832,8 +1847,9 @@ export function BaseDefinitionsDashboard({
         {activeTab === 'PRODUCTS' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 text-right" id="products-mgmt-panel">
             {/* Grid */}
-            <div className="lg:col-span-7 space-y-4">
+            <div className={`${readOnlyCommercial ? 'lg:col-span-12' : 'lg:col-span-7'} space-y-4`}>
               <h4 className="font-bold text-slate-800 text-xs flex items-center justify-end gap-1 mb-2">
+                {readOnlyCommercial && <span className="text-[10px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full font-bold">فقط‌خواندنی</span>}
                 <span>کاتالوگ جاری محصولات سفالی و آجر ساختمان</span>
                 <Briefcase className="w-4 h-4 text-slate-500" />
               </h4>
@@ -1888,42 +1904,45 @@ export function BaseDefinitionsDashboard({
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-end gap-2 border-t border-slate-100 pt-2.5">
-                      <button
-                        onClick={() => startEditingProduct(prod)}
-                        className="bg-slate-100 hover:bg-emerald-100 text-slate-600 hover:text-emerald-700 p-1.5 rounded-lg transition-all cursor-pointer"
-                        title="ویرایش کالا"
-                      >
-                        <Edit className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        onClick={() => onToggleProduct(prod.id)}
-                        className={`text-[10px] py-1 px-2.5 rounded-lg font-bold transition-all cursor-pointer ${
-                          prod.isEnabled !== false 
-                            ? 'bg-rose-50 hover:bg-rose-100 text-rose-700' 
-                            : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800'
-                        }`}
-                      >
-                        {prod.isEnabled !== false ? 'غیرفعال‌سازی' : 'فعال‌سازی'}
-                      </button>
-                      <button
-                        onClick={() => {
-                          askConfirm('حذف محصول', `آیا از حذف محصول «${prod.name}» اطمینان دارید؟`, () => {
-                            onDeleteProduct(prod.id);
-                          });
-                        }}
-                        className="bg-rose-50 hover:bg-rose-100 text-rose-600 p-1.5 rounded-lg transition-all cursor-pointer"
-                        title="حذف کالا"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+                    {!readOnlyCommercial && (
+                      <div className="flex items-center justify-end gap-2 border-t border-slate-100 pt-2.5">
+                        <button
+                          onClick={() => startEditingProduct(prod)}
+                          className="bg-slate-100 hover:bg-emerald-100 text-slate-600 hover:text-emerald-700 p-1.5 rounded-lg transition-all cursor-pointer"
+                          title="ویرایش کالا"
+                        >
+                          <Edit className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          onClick={() => onToggleProduct(prod.id)}
+                          className={`text-[10px] py-1 px-2.5 rounded-lg font-bold transition-all cursor-pointer ${
+                            prod.isEnabled !== false 
+                              ? 'bg-rose-50 hover:bg-rose-100 text-rose-700' 
+                              : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800'
+                          }`}
+                        >
+                          {prod.isEnabled !== false ? 'غیرفعال‌سازی' : 'فعال‌سازی'}
+                        </button>
+                        <button
+                          onClick={() => {
+                            askConfirm('حذف محصول', `آیا از حذف محصول «${prod.name}» اطمینان دارید؟`, () => {
+                              onDeleteProduct(prod.id);
+                            });
+                          }}
+                          className="bg-rose-50 hover:bg-rose-100 text-rose-600 p-1.5 rounded-lg transition-all cursor-pointer"
+                          title="حذف کالا"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
             </div>
 
             {/* Form */}
+            {!readOnlyCommercial && (
             <div className="lg:col-span-5 bg-slate-50 border border-slate-200 p-5 rounded-2xl space-y-4">
               <div className="flex items-center justify-between border-b border-slate-200 pb-2">
                 <h4 className="font-bold text-slate-800 text-xs">
@@ -2038,6 +2057,7 @@ export function BaseDefinitionsDashboard({
                 </div>
               </form>
             </div>
+            )}
           </div>
         )}
 
@@ -2045,10 +2065,13 @@ export function BaseDefinitionsDashboard({
         {activeTab === 'SHIPPING' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 text-right animate-fade-in font-sans pb-10" id="shipping-subtab-panel">
             {/* List */}
-            <div className="lg:col-span-8 space-y-4">
+            <div className={`${readOnlyCommercial ? 'lg:col-span-12' : 'lg:col-span-8'} space-y-4`}>
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-xs text-slate-600 flex items-center justify-between gap-1.5">
                 <div className="text-right">
-                  <h4 className="font-bold text-slate-800">ناوگان‌های همکار طبرستان</h4>
+                  <h4 className="font-bold text-slate-800 flex items-center gap-2">
+                    <span>ناوگان‌های همکار طبرستان</span>
+                    {readOnlyCommercial && <span className="text-[10px] bg-slate-200 text-slate-700 px-2 py-0.5 rounded-full font-bold">فقط‌خواندنی</span>}
+                  </h4>
                   <p className="text-[10px] text-slate-500 mt-0.5">در زمان تخصیص وسیله نقلیه در کارخانه، امکان ارجاع تکی یا گروهی سفارش به ترابری شرکت‌های منتخب زیر فراهم خواهد بود.</p>
                 </div>
                 <Truck className="w-5 h-5 text-indigo-500 flex-shrink-0" />
@@ -2063,7 +2086,7 @@ export function BaseDefinitionsDashboard({
                       <th className="p-3">مدیر عامل / رابط</th>
                       <th className="p-3">شماره تماس پشتیبانی</th>
                       <th className="p-3 text-center">وضعیت همکاری</th>
-                      <th className="p-3 text-center">عملیات</th>
+                      {!readOnlyCommercial && <th className="p-3 text-center">عملیات</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -2086,39 +2109,53 @@ export function BaseDefinitionsDashboard({
                         <td className="p-3 text-slate-600 font-sans">{company.managerName || '-'}</td>
                         <td className="p-3 font-mono text-slate-700">{company.phoneNumber}</td>
                         <td className="p-3 text-center">
-                          <button
-                            onClick={() => onToggleShippingCompany(company.id)}
-                            className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold cursor-pointer transition-all ${
-                              company.isEnabled
-                                ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                                : 'bg-rose-100 text-rose-800 border border-rose-200'
-                            }`}
-                          >
-                            {company.isEnabled ? 'فعال' : 'غیرفعال'}
-                          </button>
-                        </td>
-                        <td className="p-3 text-center">
-                          <div className="flex items-center justify-center gap-1">
-                            <button
-                              onClick={() => startEditingShippingCompany(company)}
-                              className="p-1 hover:bg-indigo-50 text-indigo-600 rounded transition-colors cursor-pointer"
-                              title="ویرایش باربری"
+                          {readOnlyCommercial ? (
+                            <span
+                              className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold inline-block ${
+                                company.isEnabled
+                                  ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                  : 'bg-rose-100 text-rose-800 border border-rose-200'
+                              }`}
                             >
-                              <Edit className="w-3.5 h-3.5" />
-                            </button>
+                              {company.isEnabled ? 'فعال' : 'غیرفعال'}
+                            </span>
+                          ) : (
                             <button
-                              onClick={() => {
-                                askConfirm('حذف شرکت باربری', `آیا از حذف «${company.name}» اطمینان دارید؟`, () => {
-                                  onDeleteShippingCompany(company.id);
-                                });
-                              }}
-                              className="p-1 hover:bg-rose-50 text-rose-600 rounded transition-colors cursor-pointer"
-                              title="حذف باربری"
+                              onClick={() => onToggleShippingCompany(company.id)}
+                              className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold cursor-pointer transition-all ${
+                                company.isEnabled
+                                  ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                  : 'bg-rose-100 text-rose-800 border border-rose-200'
+                              }`}
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              {company.isEnabled ? 'فعال' : 'غیرفعال'}
                             </button>
-                          </div>
+                          )}
                         </td>
+                        {!readOnlyCommercial && (
+                          <td className="p-3 text-center">
+                            <div className="flex items-center justify-center gap-1">
+                              <button
+                                onClick={() => startEditingShippingCompany(company)}
+                                className="p-1 hover:bg-indigo-50 text-indigo-600 rounded transition-colors cursor-pointer"
+                                title="ویرایش باربری"
+                              >
+                                <Edit className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                onClick={() => {
+                                  askConfirm('حذف شرکت باربری', `آیا از حذف «${company.name}» اطمینان دارید؟`, () => {
+                                    onDeleteShippingCompany(company.id);
+                                  });
+                                }}
+                                className="p-1 hover:bg-rose-50 text-rose-600 rounded transition-colors cursor-pointer"
+                                title="حذف باربری"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
@@ -2127,6 +2164,7 @@ export function BaseDefinitionsDashboard({
             </div>
 
             {/* Form */}
+            {!readOnlyCommercial && (
             <div className="lg:col-span-4 bg-slate-50 border border-slate-200 p-5 rounded-2xl space-y-4">
               <div className="flex items-center justify-between border-b border-slate-200 pb-2">
                 <h4 className="font-bold text-slate-800 text-xs">
@@ -2310,6 +2348,7 @@ export function BaseDefinitionsDashboard({
                 </div>
               </form>
             </div>
+            )}
           </div>
         )}
 

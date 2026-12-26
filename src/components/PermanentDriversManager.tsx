@@ -31,6 +31,7 @@ interface PermanentDriversManagerProps {
   onDeleteDriver: (driverId: string) => void;
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
   askConfirm: (title: string, message: string, onConfirm: () => void) => void;
+  readOnly?: boolean;
 }
 
 export default function PermanentDriversManager({
@@ -43,6 +44,7 @@ export default function PermanentDriversManager({
   onDeleteDriver,
   showToast,
   askConfirm,
+  readOnly = false,
 }: PermanentDriversManagerProps) {
   const [searchQuery, setSearchQuery] = useState('');
   
@@ -212,44 +214,48 @@ export default function PermanentDriversManager({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0 w-full md:w-auto justify-end">
-          {/* Download Sample Excel Button */}
-          <button
-            type="button"
-            onClick={downloadDriversSampleExcel}
-            className="px-3 py-2 bg-slate-800/80 hover:bg-slate-700 text-slate-200 hover:text-white rounded-xl text-xs font-bold transition-all border border-slate-700/80 flex items-center gap-1.5 shadow-sm cursor-pointer"
-            title="دانلود الگو فایل اکسل نمونه"
-          >
-            <Download className="w-4 h-4 text-emerald-400" />
-            <span>دانلود الگوی اکسل</span>
-          </button>
+          {!readOnly && (
+            <>
+              {/* Download Sample Excel Button */}
+              <button
+                type="button"
+                onClick={downloadDriversSampleExcel}
+                className="px-3 py-2 bg-slate-800/80 hover:bg-slate-700 text-slate-200 hover:text-white rounded-xl text-xs font-bold transition-all border border-slate-700/80 flex items-center gap-1.5 shadow-sm cursor-pointer"
+                title="دانلود الگو فایل اکسل نمونه"
+              >
+                <Download className="w-4 h-4 text-emerald-400" />
+                <span>دانلود الگوی اکسل</span>
+              </button>
 
-          {/* Excel Import Upload Button */}
-          <input
-            type="file"
-            ref={fileInputRef}
-            onChange={handleFileChange}
-            accept=".xlsx, .xls, .csv"
-            className="hidden"
-            id="excel-file-input"
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-md shadow-emerald-950/40 cursor-pointer"
-          >
-            <FileSpreadsheet className="w-4 h-4" />
-            <span>ایمپورت از فایل اکسل</span>
-          </button>
+              {/* Excel Import Upload Button */}
+              <input
+                type="file"
+                ref={fileInputRef}
+                onChange={handleFileChange}
+                accept=".xlsx, .xls, .csv"
+                className="hidden"
+                id="excel-file-input"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-md shadow-emerald-950/40 cursor-pointer"
+              >
+                <FileSpreadsheet className="w-4 h-4" />
+                <span>ایمپورت از فایل اکسل</span>
+              </button>
 
-          {/* Manual Add Driver Button */}
-          <button
-            type="button"
-            onClick={openAddModal}
-            className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-md shadow-indigo-950/40 cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>افزودن راننده جدید</span>
-          </button>
+              {/* Manual Add Driver Button */}
+              <button
+                type="button"
+                onClick={openAddModal}
+                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-md shadow-indigo-950/40 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>افزودن راننده جدید</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -297,7 +303,7 @@ export default function PermanentDriversManager({
                   <th className="py-3 px-3">باربری همکار</th>
                   <th className="py-3 px-3">کد ملی / هوشمند</th>
                   <th className="py-3 px-3 text-center">وضعیت</th>
-                  <th className="py-3 px-3 text-center w-28">عملیات</th>
+                  {!readOnly && <th className="py-3 px-3 text-center w-28">عملیات</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -347,55 +353,79 @@ export default function PermanentDriversManager({
                       )}
                     </td>
                     <td className="py-3 px-3 text-center">
-                      <button
-                        type="button"
-                        onClick={() => onToggleDriver(driver.id)}
-                        className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold transition-all ${
-                          driver.isEnabled !== false
-                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
-                            : 'bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100'
-                        }`}
-                      >
-                        {driver.isEnabled !== false ? (
-                          <>
-                            <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                            <span>فعال</span>
-                          </>
-                        ) : (
-                          <>
-                            <XCircle className="w-3 h-3 text-rose-600" />
-                            <span>غیرفعال</span>
-                          </>
-                        )}
-                      </button>
-                    </td>
-                    <td className="py-3 px-3 text-center">
-                      <div className="flex items-center justify-center gap-1">
+                      {readOnly ? (
+                        <span
+                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                            driver.isEnabled !== false
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              : 'bg-rose-50 text-rose-700 border border-rose-200'
+                          }`}
+                        >
+                          {driver.isEnabled !== false ? (
+                            <>
+                              <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                              <span>فعال</span>
+                            </>
+                          ) : (
+                            <>
+                              <XCircle className="w-3 h-3 text-rose-600" />
+                              <span>غیرفعال</span>
+                            </>
+                          )}
+                        </span>
+                      ) : (
                         <button
                           type="button"
-                          onClick={() => openEditModal(driver)}
-                          className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
-                          title="ویرایش مشخصات"
+                          onClick={() => onToggleDriver(driver.id)}
+                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold transition-all ${
+                            driver.isEnabled !== false
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
+                              : 'bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100'
+                          }`}
                         >
-                          <Edit className="w-3.5 h-3.5" />
+                          {driver.isEnabled !== false ? (
+                            <>
+                              <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                              <span>فعال</span>
+                            </>
+                          ) : (
+                            <>
+                              <XCircle className="w-3 h-3 text-rose-600" />
+                              <span>غیرفعال</span>
+                            </>
+                          )}
                         </button>
+                      )}
+                    </td>
+                    {!readOnly && (
+                      <td className="py-3 px-3 text-center">
+                        <div className="flex items-center justify-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(driver)}
+                            className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
+                            title="ویرایش مشخصات"
+                          >
+                            <Edit className="w-3.5 h-3.5" />
+                          </button>
 
-                        <button
-                          type="button"
-                          onClick={() => {
-                            askConfirm(
-                              'حذف راننده دائمی',
-                              `آیا از حذف اطلاعات راننده «${driver.driverName}» اطمینان دارید؟`,
-                              () => onDeleteDriver(driver.id)
-                            );
-                          }}
-                          className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
-                          title="حذف راننده"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </td>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              askConfirm(
+                                'حذف راننده دائمی',
+                                `آیا از حذف اطلاعات راننده «${driver.driverName}» اطمینان دارید؟`,
+                                () => onDeleteDriver(driver.id)
+                              );
+                            }}
+                            className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
+                            title="حذف راننده"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>
@@ -405,7 +435,7 @@ export default function PermanentDriversManager({
       </div>
 
       {/* Add / Edit Driver Modal */}
-      {isFormOpen && (
+      {!readOnly && isFormOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm">
           <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full p-6 text-right font-sans dir-rtl space-y-4 animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
@@ -552,7 +582,7 @@ export default function PermanentDriversManager({
       )}
 
       {/* Excel Upload Preview Modal */}
-      {parsedRows && (
+      {!readOnly && parsedRows && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm">
           <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-4xl w-full p-6 text-right font-sans dir-rtl space-y-4 max-h-[90vh] flex flex-col">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3 shrink-0">

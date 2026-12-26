@@ -195,7 +195,7 @@ export function validateId(val: any, fieldName = "شناسه"): string {
   }
 
   const clean = String(val).trim();
-  if (clean.length === 0 || clean.length > 128) {
+  if (clean.length === 0 || clean.length > 50) {
     throw ApiError.badRequest(`${fieldName} نامعتبر است.`);
   }
 

@@ -38,6 +38,7 @@ interface CommercialAnalyticsDashboardProps {
   onDispatchToFactory?: (orderId: string, comment?: string) => void;
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
   askConfirm: (title: string, message: string, onConfirm: () => void) => void;
+  readOnly?: boolean;
 }
 
 export default function CommercialAnalyticsDashboard({
@@ -48,7 +49,8 @@ export default function CommercialAnalyticsDashboard({
   onApproveOrder,
   onDispatchToFactory,
   showToast,
-  askConfirm
+  askConfirm,
+  readOnly = false
 }: CommercialAnalyticsDashboardProps) {
   // Time period filter
   const [timePeriod, setTimePeriod] = useState<'ALL' | 'TODAY' | 'WEEK' | 'MONTH'>('ALL');
@@ -705,7 +707,7 @@ export default function CommercialAnalyticsDashboard({
 
                     <td className="p-3.5 text-center">
                       <div className="flex items-center justify-center gap-1.5">
-                        {order.status === 'PENDING_APPROVAL' && onApproveOrder && (
+                        {!readOnly && order.status === 'PENDING_APPROVAL' && onApproveOrder && (
                           <button
                             type="button"
                             onClick={() => onApproveOrder(order.id)}
@@ -715,7 +717,7 @@ export default function CommercialAnalyticsDashboard({
                           </button>
                         )}
 
-                        {order.status === 'APPROVED_BY_SALES' && onDispatchToFactory && (
+                        {!readOnly && order.status === 'APPROVED_BY_SALES' && onDispatchToFactory && (
                           <button
                             type="button"
                             onClick={() => onDispatchToFactory(order.id)}

@@ -5,7 +5,6 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { Order, Product, OrderStatus, Agent, AppUser } from '../types';
-import { PRESET_AGENTS } from '../data';
 import { IRAN_PROVINCES, getCitiesForProvince, formatTerritoriesSummary, EXPORT_COUNTRIES, getBordersForCountry, normalizeProvinceName } from '../data/iranLocations';
 import { TerritoryBadgeList } from './TerritoryBadgeList';
 import { toEnglishDigits } from '../utils/numberUtils';
@@ -71,7 +70,7 @@ interface RepresentativeDashboardProps {
   orders: Order[];
   products: Product[];
   agents: Agent[];
-  onCreateOrder: (orderData: Partial<Order>) => void;
+  onCreateOrder?: (orderData: Partial<Order>) => Promise<string | null>;
   onCancelOrder: (orderId: string) => void;
   onEditOrder?: (orderId: string, editData: Partial<Order>) => void;
   onUpdatePaymentTracking: (orderId: string, paymentTrackingCode: string) => void;
@@ -86,8 +85,25 @@ interface RepresentativeDashboardProps {
   sandboxEnabled?: boolean;
 }
 
-export default function RepresentativeDashboard({
-  orders,
+type OrderFormProps = Pick<RepresentativeDashboardProps, 'products' | 'agents' | 'showToast'>;
+type ManagerOrderProps = OrderFormProps & {
+  currentUser: AppUser;
+  onCreateOrder: NonNullable<RepresentativeDashboardProps['onCreateOrder']>;
+  onClose: (createdId?: string) => void;
+};
+
+export function ManagerOrderWizard({ onClose, ...props }: ManagerOrderProps) {
+  if (props.currentUser.role !== 'SALES_MANAGER') return null;
+  return <OrderWorkspace {...props} onManagerClose={onClose} />;
+}
+
+export default function RepresentativeDashboard(props: RepresentativeDashboardProps) {
+  return <OrderWorkspace {...props} />;
+}
+
+// Both entry points use the same draft, location picker, invoice and confirmation.
+function OrderWorkspace({
+  orders = [],
   products,
   agents,
   onCreateOrder,
@@ -96,28 +112,31 @@ export default function RepresentativeDashboard({
   onUpdatePaymentTracking,
   onUpdatePaymentReceipt,
   onSaveLocation,
-  selectedAgent,
+  selectedAgent = '',
   setSelectedAgent,
   showToast,
   askConfirm,
   currentUser,
   onOpenEditProfile,
   sandboxEnabled = false,
-}: RepresentativeDashboardProps) {
-  const currentAgentObj = agents.find(a => a.alias === selectedAgent || a.agentCode === selectedAgent || a.id === selectedAgent || a.fullName === selectedAgent) || agents[0] || PRESET_AGENTS.find(a => a.alias === selectedAgent) || PRESET_AGENTS[0] || {
-    id: 'unknown',
-    fullName: 'نامشخص',
-    alias: selectedAgent,
-    agentCode: 'AG-0000',
-    phoneNumber: '',
-    address: '',
-    area: '',
-    isEnabled: true
-  };
+  onManagerClose,
+}: OrderFormProps & Partial<RepresentativeDashboardProps> & { onManagerClose?: ManagerOrderProps['onClose'] }) {
+  const managerEntry = !!onManagerClose && currentUser?.role === 'SALES_MANAGER';
+  const [managerAgentCode, setManagerAgentCode] = useState('AG-0000');
+  const agentCode = managerEntry ? managerAgentCode : currentUser?.agentCode;
+  const unassigned = managerEntry && agentCode === 'AG-0000';
+  const currentAgentObj = agentCode && agentCode !== 'AG-0000'
+    ? agents.find(a => a.agentCode === agentCode) : undefined;
+  const canCreate = !!onCreateOrder && (managerEntry ||
+    (currentUser?.role === 'REPRESENTATIVE' && !!currentAgentObj?.isEnabled));
 
   // Dashboard Tabs State ('CREATE' for new order wizard, 'TRACKING' for list)
   const [activeTab, setActiveTab] = useState<'CREATE' | 'TRACKING'>('TRACKING');
-  const [isCreateModalOpen, setIsCreateModalOpen] = useState<boolean>(false);
+  const [isCreateModalOpen, setIsCreateModalOpen] = useState(managerEntry);
+  const closeWizard = () => {
+    if (onManagerClose) onManagerClose();
+    else setIsCreateModalOpen(false);
+  };
 
   // Multi-step Form Wizard State (1: Items, 2: Location/Destination, 3: Buyer & Submit)
   const [formStep, setFormStep] = useState<number>(1);
@@ -125,7 +144,7 @@ export default function RepresentativeDashboard({
   // Form State
   const initialDefaultProduct = products.find(p => p.isEnabled !== false) || products[0];
   const [productId, setProductId] = useState<string>(initialDefaultProduct?.id || '');
-  const [quantity, setQuantity] = useState<number>(initialDefaultProduct?.defaultQuantity || 330);
+  const [quantity, setQuantity] = useState<number>(Number(initialDefaultProduct?.defaultQuantity) || 0);
 
   // Auto-sync active productId when products array changes or if current productId is invalid
   useEffect(() => {
@@ -138,7 +157,6 @@ export default function RepresentativeDashboard({
       }
     }
   }, [products, productId]);
-  const [destinationCity, setDestinationCity] = useState('تهران - تهران');
   const [exactAddress, setExactAddress] = useState('');
   const [deliveryLocationUrl, setDeliveryLocationUrl] = useState('');
   const [phoneNumber, setPhoneNumber] = useState('');
@@ -164,7 +182,7 @@ export default function RepresentativeDashboard({
           modalScrollRef.current.scrollTop = 0;
         }
         if (formStep === 1) {
-          const el = document.getElementById('modal-form-product-select') || document.getElementById('modal-form-quantity-input');
+          const el = document.getElementById('manager-order-agent') || document.getElementById('modal-form-product-select') || document.getElementById('modal-form-quantity-input');
           el?.focus({ preventScroll: false });
         } else if (formStep === 2) {
           const el = document.getElementById('modal-step2-country-select') || document.getElementById('modal-step2-province-select') || document.getElementById('modal-step2-address-textarea');
@@ -265,67 +283,46 @@ export default function RepresentativeDashboard({
   const [editAddQuantity, setEditAddQuantity] = useState<number | ''>('');
 
   // Territory-based location filtering
-  const agentTerritories = currentAgentObj.territories || [];
-  const isExportAllowed = !!currentAgentObj.isExportAgent;
+  const agentTerritories = currentAgentObj?.territories || [];
+  const isExportAllowed = !!currentAgentObj?.isExportAgent;
 
   // Export Order States
   const [isExportOrder, setIsExportOrder] = useState<boolean>(false);
-  const [selectedCountry, setSelectedCountry] = useState<string>('عراق');
-  const [selectedBorder, setSelectedBorder] = useState<string>('مرز مهران (واسط)');
+  const [selectedCountry, setSelectedCountry] = useState(EXPORT_COUNTRIES[0]?.name || '');
   const allowedBorders = getBordersForCountry(selectedCountry);
+  const [selectedBorder, setSelectedBorder] = useState(allowedBorders[0] || '');
   
   // Calculate allowed provinces for this representative
   const allowedProvinces = agentTerritories.length > 0 
     ? IRAN_PROVINCES.filter(p => agentTerritories.some(t => normalizeProvinceName(t.province) === normalizeProvinceName(p.name)))
     : IRAN_PROVINCES;
 
-  const defaultProv = allowedProvinces[0]?.name || 'تهران';
-  const defaultCities = getCitiesForProvince(defaultProv);
-  const defaultRule = agentTerritories.find(t => normalizeProvinceName(t.province) === normalizeProvinceName(defaultProv));
-  const defaultAllowedCities = (defaultRule && !defaultRule.allCities && defaultRule.cities && defaultRule.cities.length > 0)
-    ? defaultCities.filter(c => defaultRule.cities!.includes(c))
-    : defaultCities;
-  const defaultCity = defaultAllowedCities[0] || defaultCities[0] || defaultProv;
+  const citiesForAssignment = (province: string) => {
+    const cities = getCitiesForProvince(province);
+    const rule = agentTerritories.find(t => normalizeProvinceName(t.province) === normalizeProvinceName(province));
+    return rule && !rule.allCities && rule.cities?.length
+      ? cities.filter(city => rule.cities!.includes(city)) : cities;
+  };
+  const defaultProv = allowedProvinces[0]?.name || '';
+  const defaultCity = citiesForAssignment(defaultProv)[0] || '';
 
   const [selectedProvince, setSelectedProvince] = useState<string>(defaultProv);
   const [selectedCity, setSelectedCity] = useState<string>(defaultCity);
 
-  // Synchronize when agent or territory changes
-  useEffect(() => {
-    if (allowedProvinces && allowedProvinces.length > 0) {
-      const isAllowed = allowedProvinces.some(p => normalizeProvinceName(p.name) === normalizeProvinceName(selectedProvince));
-      if (!isAllowed) {
-        const nextProv = allowedProvinces[0].name;
-        setSelectedProvince(nextProv);
-        const cities = getCitiesForProvince(nextProv);
-        const rule = agentTerritories.find(t => normalizeProvinceName(t.province) === normalizeProvinceName(nextProv));
-        const validCities = (rule && !rule.allCities && rule.cities && rule.cities.length > 0)
-          ? cities.filter(c => rule.cities!.includes(c))
-          : cities;
-        setSelectedCity(validCities[0] || cities[0] || nextProv);
-      }
-    }
-  }, [agentTerritories, allowedProvinces]);
+  const allowedCities = citiesForAssignment(selectedProvince);
+  const destinationCity = isExportAllowed && isExportOrder
+    ? `صادرات به ${selectedCountry} (${selectedBorder})`
+    : `${selectedProvince} - ${selectedCity}`;
 
-  // Filter allowed cities when province changes
-  const currentTerritoryRule = agentTerritories.find(t => normalizeProvinceName(t.province) === normalizeProvinceName(selectedProvince));
-  const rawProvinceCities = getCitiesForProvince(selectedProvince);
-  const allowedCities = (currentTerritoryRule && !currentTerritoryRule.allCities && currentTerritoryRule.cities && currentTerritoryRule.cities.length > 0)
-    ? rawProvinceCities.filter(c => currentTerritoryRule.cities!.includes(c))
-    : rawProvinceCities;
-
-  // Sync destinationCity when selections change
+  // Keep the visible selection and submitted destination aligned after a territory refresh.
   useEffect(() => {
-    if (isExportAllowed && isExportOrder) {
-      setDestinationCity(`صادرات به ${selectedCountry} (${selectedBorder})`);
-    } else {
-      if (selectedProvince && selectedCity) {
-        setDestinationCity(`${selectedProvince} - ${selectedCity}`);
-      } else if (selectedProvince) {
-        setDestinationCity(selectedProvince);
-      }
+    if (!allowedProvinces.some(p => p.name === selectedProvince)) {
+      setSelectedProvince(defaultProv);
+      setSelectedCity(defaultCity);
+    } else if (!allowedCities.includes(selectedCity)) {
+      setSelectedCity(allowedCities[0] || '');
     }
-  }, [isExportAllowed, isExportOrder, selectedCountry, selectedBorder, selectedProvince, selectedCity]);
+  }, [allowedProvinces, allowedCities, selectedProvince, selectedCity, defaultProv, defaultCity]);
 
   // Selected product details
   const selectedProduct = (products.find(p => p.id === productId) || products.find(p => p.isEnabled !== false) || products[0] || {
@@ -340,18 +337,13 @@ export default function RepresentativeDashboard({
     primaryUnit: 'قالب',
     secondaryUnit: 'مترمربع',
     conversionRatio: 14,
-    defaultQuantity: 330
+    defaultQuantity: 0
   }) as Product;
 
   // Auto-sync quantity input when selected product changes
   useEffect(() => {
-    if (selectedProduct) {
-      const defQty = selectedProduct.defaultQuantity !== undefined && selectedProduct.defaultQuantity !== null 
-        ? selectedProduct.defaultQuantity 
-        : 330;
-      setQuantity(defQty);
-    }
-  }, [productId, selectedProduct?.defaultQuantity]);
+    setQuantity(Number(selectedProduct.defaultQuantity) || 0);
+  }, [productId, selectedProduct.defaultQuantity]);
 
   const estimatedPrice = quantity * selectedProduct.pricePerUnit;
 
@@ -452,54 +444,38 @@ export default function RepresentativeDashboard({
     );
   });
 
-  // Track the agent alias for which default inputs have been initialized
+  // Reset assignment-specific fields only on an actual code change.
   const initializedAgentRef = React.useRef<string | null>(null);
 
-  // Autofill representative territory when selectedAgent changes
+  // Resolve only the authenticated or explicitly selected code, never a fallback alias.
   useEffect(() => {
-    if (!selectedAgent) return;
-
-    if (initializedAgentRef.current !== selectedAgent) {
-      initializedAgentRef.current = selectedAgent;
-      const allAgents = agents.length > 0 ? agents : PRESET_AGENTS;
-      const agentObj = allAgents.find(a => a.alias === selectedAgent);
-      if (agentObj) {
-        setExactAddress('');
-        setPhoneNumber('');
-        
-        const tList = agentObj.territories || [];
-        if (tList.length > 0) {
-          const firstT = tList[0];
-          setSelectedProvince(firstT.province);
-          if (firstT.allCities) {
-            const cList = getCitiesForProvince(firstT.province);
-            setSelectedCity(cList[0] || firstT.province);
-          } else {
-            const cList = firstT.cities && firstT.cities.length > 0 ? firstT.cities : getCitiesForProvince(firstT.province);
-            setSelectedCity(cList[0] || firstT.province);
-          }
-        } else {
-          setSelectedProvince('تهران');
-          setSelectedCity('تهران');
-        }
-      }
-    }
-  }, [selectedAgent, agents]);
+    if (!agentCode || (!unassigned && !currentAgentObj) || initializedAgentRef.current === agentCode) return;
+    initializedAgentRef.current = agentCode;
+    setIsExportOrder(false);
+    setDeliveryLocationUrl('');
+    setExactAddress('');
+    setPhoneNumber('');
+    setSelectedProvince(defaultProv);
+    setSelectedCity(defaultCity);
+  }, [agentCode, currentAgentObj, unassigned, defaultProv, defaultCity]);
 
   // Handle adding current selected product to multi-product invoice list
   const handleAddProductToInvoice = () => {
-    if (!quantity || quantity <= 0) {
+    if (!Number.isSafeInteger(quantity) || quantity <= 0) {
       showToast('لطفاً مقدار معتبری وارد کنید.', 'error');
       return;
     }
     const currentProdId = productId || selectedProduct.id;
-    const prodObj = products.find(p => p.id === currentProdId) || selectedProduct;
-    if (!prodObj || !prodObj.id) return;
+    const prodObj = products.find(p => p.id === currentProdId && p.isEnabled);
+    if (!prodObj?.id || !Number.isFinite(Number(prodObj.pricePerUnit)) || Number(prodObj.pricePerUnit) <= 0) {
+      showToast('لطفاً کالای فعال با قیمت معتبر انتخاب کنید.', 'error');
+      return;
+    }
 
     const existingIdx = invoiceItems.findIndex(item => item.productId === prodObj.id);
     if (existingIdx !== -1) {
       const updated = [...invoiceItems];
-      updated[existingIdx].quantity += quantity;
+      updated[existingIdx] = { ...updated[existingIdx], quantity: updated[existingIdx].quantity + quantity };
       setInvoiceItems(updated);
     } else {
       setInvoiceItems([...invoiceItems, {
@@ -760,7 +736,7 @@ export default function RepresentativeDashboard({
           } else if (tCheck.matchedProvince && tCheck.matchedCity) {
             if (allowedProvinces.some(p => p.name === tCheck.matchedProvince)) {
               setSelectedProvince(tCheck.matchedProvince);
-              if (allowedCities.includes(tCheck.matchedCity)) {
+              if (citiesForAssignment(tCheck.matchedProvince).includes(tCheck.matchedCity)) {
                 setSelectedCity(tCheck.matchedCity);
               }
             }
@@ -828,9 +804,9 @@ export default function RepresentativeDashboard({
       .replace(/[\s\-_]/g, '');
   };
 
-  // Open Proforma Invoice Preview Modal
-  const handleOpenProformaPreview = () => {
-    if (!currentAgentObj.isEnabled) {
+  // Validate both the preview and the confirmed invoice against current data.
+  const validateOrder = () => {
+    if (!canCreate || !agentCode || (!unassigned && !currentAgentObj?.isEnabled)) {
       showToast('این نمایندگی در حال حاضر غیرفعال است و امکان ثبت سفارش روی آن وجود ندارد.', 'error');
       return;
     }
@@ -870,8 +846,18 @@ export default function RepresentativeDashboard({
           pricePerUnit: selectedProduct.pricePerUnit
         }];
 
-    if (finalItems.length === 1 && !finalItems[0].productId) {
-      showToast('لطفاً حداقل یک محصول به فاکتور سفارش خود اضافه کنید.', 'error');
+    if (finalItems.some(item => {
+      const product = products.find(p => p.id === item.productId);
+      const price = Number(product?.pricePerUnit);
+      return !item.productId || !product?.isEnabled || !Number.isSafeInteger(item.quantity) || item.quantity <= 0 ||
+        !Number.isFinite(price) || price <= 0 || price !== Number(item.pricePerUnit);
+    })) {
+      showToast('کالا، تعداد یا قیمت معتبر نیست. اقلام سفارش را دوباره بررسی کنید.', 'error');
+      return;
+    }
+    if (isExportOrder ? !isExportAllowed || !allowedBorders.includes(selectedBorder)
+        : !allowedProvinces.some(p => p.name === selectedProvince) || !allowedCities.includes(selectedCity)) {
+      showToast('لطفاً مقصد مجاز سفارش را انتخاب کنید.', 'error');
       return;
     }
 
@@ -883,14 +869,21 @@ export default function RepresentativeDashboard({
       }
     }
 
+    return { finalItems, cleanBuyer, cleanPhone, agentCode };
+  };
+
+  const handleOpenProformaPreview = () => {
+    const draft = validateOrder();
+    if (!draft || isSubmitting) return;
+    const { finalItems, cleanBuyer, cleanPhone, agentCode } = draft;
     const totalAmount = finalItems.reduce((acc, item) => acc + (item.quantity * item.pricePerUnit), 0);
 
     setProformaModalData({
       isDraft: true,
       orderNumber: `PRE-${Math.floor(100000 + Math.random() * 900000)}`,
       date: new Date().toLocaleDateString('fa-IR'),
-      agentName: currentAgentObj.alias,
-      agentCode: currentAgentObj.agentCode,
+      agentName: currentAgentObj?.alias || 'بدون نماینده',
+      agentCode,
       buyerName: cleanBuyer,
       phoneNumber: cleanPhone,
       destinationCity,
@@ -910,66 +903,25 @@ export default function RepresentativeDashboard({
   // Final Submit Handler triggers Proforma Preview first
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-
-    const cleanBuyer = buyerName.trim();
-    if (!cleanBuyer) {
-      showToast('تکمیل مشخصات خریدار الزامی است. لطفاً نام و مشخصات خریدار را وارد فرمایید.', 'error');
-      setFormStep(3);
-      setTimeout(() => document.getElementById('modal-step3-buyer-input')?.focus(), 100);
-      return;
-    }
-
-    const cleanPhone = normalizeDigits(phoneNumber.trim());
-    if (!cleanPhone) {
-      showToast('تکمیل شماره تماس خریدار الزامی است. لطفاً شماره تماس همراه را وارد فرمایید.', 'error');
-      setFormStep(3);
-      setTimeout(() => document.getElementById('modal-step3-phone-input')?.focus(), 100);
-      return;
-    }
-
-    if (cleanPhone.length < 10 || cleanPhone.length > 13) {
-      showToast('لطفاً یک شماره تماس معتبر (مانند ۰۹۱۲۳۴۵۶۷۸۹) وارد فرمایید.', 'error');
-      setFormStep(3);
-      setTimeout(() => document.getElementById('modal-step3-phone-input')?.focus(), 100);
-      return;
-    }
-
     handleOpenProformaPreview();
   };
 
   // Execute Final Order Submission after Proforma Confirmation
-  const executeFinalSubmission = () => {
-    const cleanBuyer = buyerName.trim();
-    const cleanPhone = normalizeDigits(phoneNumber.trim());
-
-    if (!cleanBuyer) {
-      showToast('مشخصات خریدار الزامی است.', 'error');
-      setFormStep(3);
+  const executeFinalSubmission = async () => {
+    if (!onCreateOrder || isSubmitting || !proformaModalData?.isDraft) return;
+    const draft = validateOrder();
+    if (!draft) return;
+    const { finalItems, cleanBuyer, cleanPhone, agentCode } = draft;
+    if (agentCode !== proformaModalData.agentCode || destinationCity !== proformaModalData.destinationCity ||
+        cleanBuyer !== proformaModalData.buyerName || cleanPhone !== proformaModalData.phoneNumber ||
+        exactAddress !== proformaModalData.exactAddress || (deliveryLocationUrl.trim() || undefined) !== proformaModalData.deliveryLocationUrl ||
+        serializeItemsJson(finalItems) !== serializeItemsJson(proformaModalData.items)) {
+      showToast('اطلاعات سفارش تغییر کرده است. پیش‌فاکتور را دوباره بررسی کنید.', 'error');
       return;
     }
-
-    if (!cleanPhone) {
-      showToast('شماره تماس خریدار الزامی است.', 'error');
-      setFormStep(3);
-      return;
-    }
-
-    const activeProdId = productId || selectedProduct.id;
-    const finalItems = invoiceItems.length > 0 
-      ? invoiceItems 
-      : [{
-          id: 'item-def',
-          productId: activeProdId,
-          productName: selectedProduct.name,
-          quantity,
-          unit: selectedProduct.unit,
-          pricePerUnit: selectedProduct.pricePerUnit
-        }];
 
     setIsSubmitting(true);
-    setProformaModalData(null);
-
-    setTimeout(() => {
+    try {
       const rootProductId = finalItems[0].productId;
       const rootProductName = finalItems.length === 1 
         ? finalItems[0].productName 
@@ -977,9 +929,9 @@ export default function RepresentativeDashboard({
       const rootQuantity = finalItems.reduce((acc, item) => acc + item.quantity, 0);
       const rootUnit = finalItems[0].unit;
 
-      onCreateOrder({
-        customerName: currentAgentObj.alias,
-        agentCode: currentAgentObj.agentCode,
+      const createdId = await onCreateOrder({
+        customerName: unassigned ? cleanBuyer : currentAgentObj?.alias,
+        agentCode,
         productId: rootProductId,
         productName: rootProductName,
         quantity: rootQuantity,
@@ -998,8 +950,15 @@ export default function RepresentativeDashboard({
         deliveryLocationUrl: deliveryLocationUrl.trim() || undefined
       });
 
+      if (!createdId) return;
+      setProformaModalData(null);
+      if (onManagerClose) {
+        onManagerClose(createdId);
+        return;
+      }
+
       // Reset form fields
-      setQuantity(selectedProduct.defaultQuantity || 330);
+      setQuantity(Number(selectedProduct.defaultQuantity) || 0);
       setExactAddress('');
       setDeliveryLocationUrl('');
       setPhoneNumber('');
@@ -1015,12 +974,14 @@ export default function RepresentativeDashboard({
       setActiveTab('TRACKING');
 
       setSuccessMessage('سفارش شما با موفقیت ثبت شد و به پنل مدیریت فروش ارسال گردید.');
-      setIsSubmitting(false);
-
       setTimeout(() => {
         setSuccessMessage('');
       }, 5000);
-    }, 600);
+    } catch {
+      showToast('نتیجه ارسال مشخص نیست. پیش از ارسال مجدد، فهرست سفارش‌ها را بررسی کنید.', 'error');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const getStatusLabelAndColor = (status: OrderStatus) => {
@@ -1043,10 +1004,11 @@ export default function RepresentativeDashboard({
   };
 
   return (
-    <div className="space-y-6 text-right dir-rtl font-sans" id="rep-dashboard">
+    <div className="space-y-6 text-right dir-rtl font-sans" id={managerEntry ? undefined : 'rep-dashboard'}>
+      {!managerEntry && <>
       
       {/* Simulation Dropdown Bar (Only for Sales Manager in Sandbox Mode) */}
-      {sandboxEnabled && currentUser?.role === 'SALES_MANAGER' && (
+      {sandboxEnabled && setSelectedAgent && currentUser?.role === 'SALES_MANAGER' && (
         <div className="bg-emerald-50 p-2.5 sm:p-3 rounded-2xl border-2 border-emerald-300 text-xs font-black text-emerald-950 flex flex-wrap items-center justify-between gap-2 shadow-xs" id="agent-selector-box">
           <span className="text-xs sm:text-sm text-emerald-950 font-black shrink-0">📲 شبیه‌ساز ورود به عنوان نمایندگی فروش:</span>
           <select
@@ -1077,6 +1039,7 @@ export default function RepresentativeDashboard({
               ? 'bg-emerald-700 text-white shadow-md border-2 border-emerald-800 font-black'
               : 'bg-emerald-700 hover:bg-emerald-800 text-white border-2 border-emerald-800 font-black shadow-sm'
           }`}
+          disabled={!canCreate}
           id="rep-tab-create"
         >
           <PlusCircle className="w-5 h-5 text-white stroke-[2.5]" />
@@ -1215,7 +1178,7 @@ export default function RepresentativeDashboard({
       </div>
 
       {/* Floating Action Button for Mobile Quick Order */}
-      <div className="fixed bottom-5 left-5 z-40 sm:hidden">
+      {canCreate && <div className="fixed bottom-5 left-5 z-40 sm:hidden">
         <button
           type="button"
           onClick={() => {
@@ -1227,10 +1190,11 @@ export default function RepresentativeDashboard({
           <PlusCircle className="w-5 h-5" />
           <span>ثبت سفارش</span>
         </button>
-      </div>
+      </div>}
+      </>}
 
       {/* FULL-SCREEN / MOBILE-OPTIMIZED ORDER WIZARD MODAL */}
-      {isCreateModalOpen && (
+      {isCreateModalOpen && canCreate && (
         <div className="fixed inset-0 z-50 bg-slate-900/75 backdrop-blur-xs flex flex-col justify-end sm:justify-center items-center p-0 sm:p-4 animate-fadeIn" id="order-wizard-modal">
           <div className="bg-white w-full sm:max-w-2xl h-[100dvh] sm:h-auto sm:max-h-[92vh] sm:rounded-3xl shadow-2xl flex flex-col overflow-hidden border border-slate-200 dir-rtl text-right font-sans">
             
@@ -1245,13 +1209,16 @@ export default function RepresentativeDashboard({
                     <span>ثبت سفارش جدید</span>
                     <span className="text-[10px] bg-emerald-600/60 text-emerald-100 px-2 py-0.5 rounded-full font-mono">۳ گام سریع</span>
                   </h3>
-                  <p className="text-[11px] text-slate-300 font-mono">نمایندگی: {currentAgentObj?.alias} ({currentAgentObj?.agentCode})</p>
+                  <p className="text-[11px] text-slate-300 font-mono">
+                    {unassigned ? 'بدون نماینده' : `نمایندگی: ${currentAgentObj?.alias || 'نامعتبر'}`} ({agentCode})
+                  </p>
                 </div>
               </div>
 
               <button
                 type="button"
-                onClick={() => setIsCreateModalOpen(false)}
+                onClick={closeWizard}
+                disabled={isSubmitting}
                 className="w-8 h-8 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer"
                 title="بستن"
               >
@@ -1323,6 +1290,26 @@ export default function RepresentativeDashboard({
             {/* Modal Body - Scrollable content area */}
             <div ref={modalScrollRef} className="flex-1 overflow-y-auto p-4 space-y-4 font-sans">
               <form onSubmit={handleSubmit} className="space-y-4">
+                {managerEntry && formStep === 1 && (
+                  <label className="block text-xs font-bold text-slate-800">
+                    نمایندگی سفارش
+                    <select
+                      id="manager-order-agent"
+                      className="mt-1 w-full rounded-xl border-2 border-slate-300 bg-white p-2 text-sm focus:border-emerald-600"
+                      value={managerAgentCode}
+                      onChange={e => setManagerAgentCode(e.target.value)}
+                      disabled={isSubmitting}
+                    >
+                      <option value="AG-0000">بدون نماینده</option>
+                      {!unassigned && !currentAgentObj?.isEnabled && (
+                        <option disabled value={managerAgentCode}>نمایندگی انتخاب‌شده در دسترس نیست</option>
+                      )}
+                      {agents.filter(a => a.isEnabled && a.agentCode?.trim() && a.agentCode !== 'AG-0000').map(a => (
+                        <option key={a.id} value={a.agentCode}>{a.alias} ({a.agentCode})</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 {/* STEP 1: PRODUCT SELECTION & QUANTITY */}
                 {formStep === 1 && (
                   <div className="space-y-4 animate-fadeIn">
@@ -1567,7 +1554,7 @@ export default function RepresentativeDashboard({
                     </div>
 
                     {/* Territory Scope Info Box */}
-                    <div className="bg-sky-50 border border-sky-200 rounded-xl p-3 text-xs space-y-2">
+                    {currentAgentObj && <div className="bg-sky-50 border border-sky-200 rounded-xl p-3 text-xs space-y-2">
                       <div className="flex items-center gap-1.5 text-sky-950 font-bold">
                         <ShieldCheck className="w-4 h-4 text-sky-600" />
                         <span>محدوده مجاز ثبت سفارش نمایندگی شما:</span>
@@ -1578,7 +1565,7 @@ export default function RepresentativeDashboard({
                           {formatTerritoriesSummary(agentTerritories)}
                         </p>
                       </div>
-                    </div>
+                    </div>}
 
                     {/* Export Agent Toggle */}
                     {isExportAllowed && (
@@ -1612,7 +1599,7 @@ export default function RepresentativeDashboard({
                             }}
                             className="w-full bg-white border-2 border-sky-300 rounded-xl py-2 px-3 text-xs text-slate-900 font-bold focus:outline-none focus:border-sky-600 focus:ring-2 focus:ring-sky-500/20 shadow-2xs cursor-pointer"
                           >
-                            {EXPORT_COUNTRIES.map(c => <option key={c} value={c}>{c}</option>)}
+                            {EXPORT_COUNTRIES.map(c => <option key={c.name} value={c.name}>{c.name}</option>)}
                           </select>
                         </div>
                         <div>
@@ -1635,8 +1622,7 @@ export default function RepresentativeDashboard({
                             value={selectedProvince}
                             onChange={(e) => {
                               setSelectedProvince(e.target.value);
-                              const cities = getCitiesForProvince(e.target.value);
-                              setSelectedCity(cities[0] || e.target.value);
+                              setSelectedCity(citiesForAssignment(e.target.value)[0] || '');
                             }}
                             className="w-full bg-emerald-50/30 hover:bg-emerald-50/50 border-2 border-slate-300/90 rounded-xl py-2 px-3 text-xs text-slate-900 font-black cursor-pointer focus:outline-none focus:border-emerald-600 focus:bg-white focus:ring-2 focus:ring-emerald-500/20 shadow-2xs transition-all"
                           >
@@ -1949,7 +1935,8 @@ export default function RepresentativeDashboard({
               ) : (
                 <button
                   type="button"
-                  onClick={() => setIsCreateModalOpen(false)}
+                  onClick={closeWizard}
+                  disabled={isSubmitting}
                   className="bg-slate-200/80 hover:bg-slate-300 text-slate-700 font-bold py-2.5 px-4 rounded-xl text-xs transition-all cursor-pointer border border-slate-300/60"
                 >
                   انصراف
@@ -2030,7 +2017,7 @@ export default function RepresentativeDashboard({
       )}
 
       {/* TAB 2: ORDER HISTORY & TRACKING LIST */}
-      {activeTab === 'TRACKING' && (
+      {!managerEntry && activeTab === 'TRACKING' && (
         <div className="bg-white rounded-2xl border-2 border-slate-300 shadow-sm p-4 sm:p-6" id="rep-column-list">
           
           {/* Search and Collapse Controls Bar */}
@@ -2144,7 +2131,7 @@ export default function RepresentativeDashboard({
                           <span>جزئیات کامل</span>
                         </button>
 
-                        {onEditOrder && order.status !== 'LOADED_AND_DISPATCHED' && order.status !== 'REJECTED' && (
+                        {onEditOrder && (order.status === 'PENDING_APPROVAL' || order.status === 'APPROVED_BY_SALES') && (
                           <button
                             type="button"
                             onClick={() => handleOpenEditModal(order)}
@@ -2946,6 +2933,7 @@ export default function RepresentativeDashboard({
                         paymentTrackingCode: standaloneTrackingCode
                       });
                     } else {
+                      if (!onUpdatePaymentTracking) return;
                       onUpdatePaymentTracking(standaloneReceiptOrder.id, standaloneTrackingCode);
                     }
                     showToast('فیش واریزی با موفقیت ثبت گردید.', 'success');
@@ -3029,7 +3017,7 @@ export default function RepresentativeDashboard({
       )}
 
       {/* Concise Order Items Preview Modal */}
-      {proformaModalData && (
+      {canCreate && proformaModalData && (
         <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fadeIn dir-rtl text-right">
           <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-xl w-full p-4 sm:p-5 space-y-4 max-h-[90vh] overflow-y-auto font-sans">
             
@@ -3048,6 +3036,7 @@ export default function RepresentativeDashboard({
               <button
                 type="button"
                 onClick={() => setProformaModalData(null)}
+                disabled={isSubmitting}
                 className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -3059,6 +3048,7 @@ export default function RepresentativeDashboard({
               <div>
                 <span className="text-slate-400 text-[10px] block">خریدار / نمایندگی:</span>
                 <strong className="text-slate-900">{proformaModalData.buyerName}</strong>
+                {managerEntry && <span className="block">{proformaModalData.agentName} ({proformaModalData.agentCode})</span>}
                 <span className="text-[10px] text-slate-500 block font-mono">{proformaModalData.phoneNumber}</span>
               </div>
               <div>
@@ -3120,6 +3110,7 @@ export default function RepresentativeDashboard({
               <button
                 type="button"
                 onClick={() => setProformaModalData(null)}
+                disabled={isSubmitting}
                 className="bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold px-4 py-2 rounded-xl text-xs transition-all cursor-pointer border border-slate-300"
               >
                 {proformaModalData.isDraft ? '✏️ اصلاح مشخصات' : 'بستن'}
@@ -3197,7 +3188,7 @@ export default function RepresentativeDashboard({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-slate-700">
                   <div>خریدار پروژه: <strong className="text-slate-900">{selectedOrderDetails.buyerName || selectedOrderDetails.customerName}</strong></div>
                   <div>شماره تماس: <strong className="text-slate-900 font-mono">{selectedOrderDetails.phoneNumber || 'ثبت نشده'}</strong></div>
-                  <div>نمایندگی: <strong className="text-slate-900">{selectedOrderDetails.customerName} ({selectedOrderDetails.agentCode || currentAgentObj.agentCode})</strong></div>
+                  <div>نمایندگی: <strong className="text-slate-900">{selectedOrderDetails.customerName} ({selectedOrderDetails.agentCode || currentAgentObj?.agentCode})</strong></div>
                   {selectedOrderDetails.isExportOrder && (
                     <div className="text-amber-800 font-bold">🌍 سفارش صادراتی: {selectedOrderDetails.destinationCountry || 'خارج از کشور'}</div>
                   )}
@@ -3293,7 +3284,7 @@ export default function RepresentativeDashboard({
 
               {/* Footer Actions */}
               <div className="pt-3 border-t border-slate-200 flex items-center justify-between gap-2">
-                {onEditOrder && selectedOrderDetails.status !== 'LOADED_AND_DISPATCHED' && selectedOrderDetails.status !== 'REJECTED' ? (
+                {onEditOrder && (selectedOrderDetails.status === 'PENDING_APPROVAL' || selectedOrderDetails.status === 'APPROVED_BY_SALES') ? (
                   <button
                     type="button"
                     onClick={() => {

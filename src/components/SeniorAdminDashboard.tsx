@@ -571,14 +571,14 @@ export default function SeniorAdminDashboard({
             <div>
               <h3 className="text-sm font-black text-amber-300 flex items-center gap-2">
                 <Shield className="w-4 h-4 text-emerald-400" />
-                <span>تعریف و مدیریت دسترسی کاربران، نمایندگان و اطلاعات پایه (دسترسی ویژه ادمین ارشد)</span>
+                <span>مدیریت کاربران، دسترسی‌ها و تنظیمات ایمیل (مشاهدهٔ اطلاعات پایه تجاری)</span>
               </h3>
               <p className="text-xs text-slate-300 mt-1 leading-relaxed">
-                دسترسی کامل مدیریت جهت تعریف حساب کاربران، فعال‌سازی کدهای نمایندگی، فهرست محصولات و شرکت‌های حمل و نقل
+                مدیریت حساب‌های کاربری، رمز عبور و تنظیمات سرویس ایمیل در اختیار ادمین ارشد است؛ بخش‌های تجاری (نمایندگی‌ها، محصولات و باربری‌ها) به‌صورت فقط‌خواندنی نمایش داده می‌شوند.
               </p>
             </div>
             <span className="px-3 py-1 bg-emerald-500 text-slate-950 font-black text-xs rounded-lg shadow-sm whitespace-nowrap">
-              دسترسی کامل ادمین ارشد 🛡️
+              مدیریت کاربران و امنیت 🛡️
             </span>
           </div>
 
@@ -589,6 +589,7 @@ export default function SeniorAdminDashboard({
             shippingCompanies={shippingCompanies}
             permanentDrivers={permanentDrivers}
             initialTab="PARTNERS_MGMT"
+            readOnlyCommercial={true}
             onApproveOrder={onApproveOrder || (() => {})}
             onRejectOrder={onRejectOrder || (() => {})}
             onDispatchToFactory={onDispatchToFactory || (() => {})}
@@ -758,9 +759,9 @@ export default function SeniorAdminDashboard({
           <div className="p-4 bg-amber-50 rounded-2xl border border-amber-200 text-amber-900 text-xs flex items-center gap-3">
             <Truck className="w-6 h-6 text-amber-600 shrink-0" />
             <div>
-              <strong className="font-extrabold text-sm block">پنل اختصاصی ثبت و مدیریت دائم رانندگان</strong>
+              <strong className="font-extrabold text-sm block">مشاهده و استعلام فهرست رانندگان دائم ناوگان (فقط‌خواندنی)</strong>
               <p className="text-amber-800 mt-0.5">
-                کلیه اختیارات ثبت، ویرایش، خروجی اکسل و فعال/غیرفعال‌سازی رانندگان ناوگان حمل و نقل به این بخش در پنل ادمین ارشد نرم‌افزار منتقل شده است.
+                در راستای تفکیک دسترسی‌های فنی و عملیاتی، ثبت، ویرایش و مدیریت رانندگان بر عهدهٔ مدیریت فروش، ترابری کارخانه و شرکت‌های حمل همکار است و این بخش برای ادمین سیستم فقط‌خواندنی می‌باشد.
               </p>
             </div>
           </div>
@@ -775,6 +776,7 @@ export default function SeniorAdminDashboard({
             onDeleteDriver={onDeletePermanentDriver || (() => {})}
             showToast={showToast}
             askConfirm={askConfirm}
+            readOnly={true}
           />
         </div>
       )}

@@ -227,6 +227,8 @@ describe("Cross-Representative & Cross-Shipping-Company Order Data Isolation Tes
           phoneNumber: "09121112233",
           destinationCity: "تهران",
           exactAddress: "بزرگراه همت، برج میلاد، طبقه سوم",
+          productId: "prod-1",
+          productName: "سفال سقف طبرستان (طرح کلاسیک)",
           quantity: 150,
           unit: "متر مربع",
           paymentTrackingCode: "TRK-TEHRAN-9081",
@@ -245,6 +247,8 @@ describe("Cross-Representative & Cross-Shipping-Company Order Data Isolation Tes
           phoneNumber: "09139998877",
           destinationCity: "اصفهان",
           exactAddress: "میدان انقلاب، خیابان چهارباغ عباسی",
+          productId: "prod-1",
+          productName: "سفال سقف طبرستان (طرح کلاسیک)",
           quantity: 280,
           unit: "متر مربع",
           paymentTrackingCode: "TRK-ESFAHAN-6055",
@@ -263,6 +267,8 @@ describe("Cross-Representative & Cross-Shipping-Company Order Data Isolation Tes
           phoneNumber: "09115554433",
           destinationCity: "ساری",
           exactAddress: "کیلومتر ۳ جاده فیروزکوه",
+          productId: "prod-1",
+          productName: "سفال سقف طبرستان (طرح کلاسیک)",
           quantity: 500,
           unit: "متر مربع",
           agentCode: "AG-0000"
@@ -296,6 +302,8 @@ describe("Cross-Representative & Cross-Shipping-Company Order Data Isolation Tes
           phoneNumber: "09135554433",
           destinationCity: "اصفهان",
           exactAddress: "شهرک صنعتی جی",
+          productId: "prod-1",
+          productName: "سفال سقف طبرستان (طرح کلاسیک)",
           quantity: 400,
           unit: "متر مربع",
           agentCode: "AG-0000"
@@ -461,6 +469,8 @@ describe("Cross-Representative & Cross-Shipping-Company Order Data Isolation Tes
           phoneNumber: "09121234567",
           destinationCity: "تهران",
           exactAddress: "تهران تست",
+          productId: "prod-1",
+          productName: "سفال سقف طبرستان (طرح کلاسیک)",
           quantity: 10,
           agentCode: "AG-6055" // Maliciously trying to create under Rep 2
         }
@@ -486,6 +496,8 @@ describe("Cross-Representative & Cross-Shipping-Company Order Data Isolation Tes
           phoneNumber: "09125556677",
           destinationCity: "ساری",
           exactAddress: "ساری آدرس",
+          productId: "prod-1",
+          productName: "سفال سقف طبرستان (طرح کلاسیک)",
           quantity: 20
         }
       });

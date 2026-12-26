@@ -17,7 +17,6 @@ import {
   Archive, 
   Zap, 
   Search,
-  Navigation,
   Check,
   Square,
   Send,
@@ -32,7 +31,6 @@ interface FactoryDashboardProps {
   permanentDrivers?: PermanentDriver[];
   onAssignVehicle: (orderId: string, vehicle: VehicleDetails) => void;
   onRequestTransport?: (orderId: string, shippingCompanyId: string, shippingAgency: string) => void;
-  onDispatchOrder: (orderId: string) => void;
   onSaveLocation?: (orderId: string, deliveryLocationUrl: string) => Promise<void>;
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
   askConfirm: (title: string, message: string, onConfirm: () => void) => void;
@@ -45,7 +43,6 @@ export default function FactoryDashboard({
   permanentDrivers = [],
   onAssignVehicle,
   onRequestTransport,
-  onDispatchOrder,
   showToast,
   askConfirm,
 }: FactoryDashboardProps) {
@@ -672,13 +669,9 @@ export default function FactoryDashboard({
                       </div>
                     </div>
 
-                    <button
-                      onClick={() => onDispatchOrder(order.id)}
-                      className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2.5 px-5 rounded-xl text-xs transition-colors cursor-pointer flex items-center justify-center gap-2 self-end shadow-sm"
-                    >
-                      <Navigation className="w-4 h-4" />
-                      <span>بارگیری شد و ترخصیص خروج کامیون</span>
-                    </button>
+                    <div className="bg-amber-50 border border-amber-200 text-amber-900 font-bold py-2.5 px-4 rounded-xl text-xs self-end">
+                      بارگیری و ترخیص خروج از مسیر انبار محصول و گیت حراست ثبت می‌شود.
+                    </div>
                   </div>
                 )}
 

@@ -731,20 +731,68 @@ export default function App() {
     }
   };
 
-  // 1. Create Order (Called by Representative)
-  const handleCreateOrder = async (orderData: Partial<Order>) => {
+  // Restored user data and the displayed dashboard alone do not grant order creation.
+  const [verifiedOrderUser, setVerifiedOrderUser] = useState<AppUser | null>(null);
+  const creatingOrder = React.useRef(false);
+  const matchesOrderSession = async (expected: AppUser, headers: Record<string, string>) => {
+    const response = await fetch('/api/auth/me', { headers, cache: 'no-store' });
+    if (!response.ok) return false;
+    const session = await response.json();
+    const user = session?.user;
+    return session?.success === true && user?.id === expected.id && user.role === expected.role &&
+      user.isEnabled === true && !user.mustChangePassword &&
+      (user.role === 'SALES_MANAGER' || (user.role === 'REPRESENTATIVE' && !!user.agentCode &&
+        user.agentCode === expected.agentCode));
+  };
+  useEffect(() => {
+    if (!currentUser?.id || currentUser.mustChangePassword ||
+        (currentUser.role !== 'SALES_MANAGER' && currentUser.role !== 'REPRESENTATIVE')) return;
+    let cancelled = false;
+    const verifyOrderUser = async () => {
+      try {
+        const verified = await matchesOrderSession(currentUser, getAuthHeaders());
+        if (!cancelled && verified) setVerifiedOrderUser(currentUser);
+      } catch {
+        if (!cancelled) showToast('امکان بررسی مجوز ثبت سفارش وجود ندارد.', 'error');
+      }
+    };
+    void verifyOrderUser();
+    return () => { cancelled = true; };
+  }, [currentUser]);
+
+  const canCreateOrder = !!currentUser && verifiedOrderUser === currentUser &&
+    currentUser.role === activeRole && (activeRole === 'SALES_MANAGER' || activeRole === 'REPRESENTATIVE');
+
+  const handleCreateOrder = async (orderData: Partial<Order>): Promise<string | null> => {
+    if (creatingOrder.current) return null;
+    const code = orderData.agentCode;
+    const unassigned = currentUser?.role === 'SALES_MANAGER' && code === 'AG-0000';
+    const agent = !unassigned && agents.find(a => a.isEnabled && a.agentCode === code);
+    if (!currentUser || !canCreateOrder || isLocked || !code?.trim() || code !== code.trim() ||
+        (!unassigned && (code === 'AG-0000' || !agent)) ||
+        (currentUser.role === 'REPRESENTATIVE' && code !== currentUser.agentCode)) {
+      showToast('مجوز ثبت سفارش با این کد نمایندگی وجود ندارد.', 'error');
+      return null;
+    }
+    creatingOrder.current = true;
     try {
+      // A different session may have replaced the stored login since the wizard opened.
+      const headers = getAuthHeaders({ 'Content-Type': 'application/json' });
+      if (!await matchesOrderSession(currentUser, headers) || headers.Authorization !== getAuthHeaders().Authorization) {
+        showToast('هویت کاربر تأیید نشد. سفارش ارسال نشد.', 'error');
+        return null;
+      }
       const response = await fetch('/api/orders', {
         method: 'POST',
-        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        headers,
         body: JSON.stringify({
-          customerName: orderData.customerName || orderData.buyerName || selectedAgent,
-          agentCode: orderData.agentCode || 'AG-0000',
-          productId: orderData.productId || 'prod-1',
-          productName: orderData.productName || '',
-          quantity: orderData.quantity || 1000,
-          unit: orderData.unit || 'عدد',
-          destinationCity: orderData.destinationCity || 'نامشخص',
+          customerName: unassigned ? orderData.buyerName : orderData.customerName,
+          agentCode: code,
+          productId: orderData.productId,
+          productName: orderData.productName,
+          quantity: orderData.quantity,
+          unit: orderData.unit,
+          destinationCity: orderData.destinationCity,
           exactAddress: orderData.exactAddress || '',
           phoneNumber: orderData.phoneNumber || '',
           buyerName: orderData.buyerName || orderData.customerName || '',
@@ -759,15 +807,24 @@ export default function App() {
         })
       });
 
-      if (response.ok) {
-        showToast('سفارش جدید با موفقیت ثبت سیستم شد.', 'success');
-        refreshAllData();
-      } else {
+      if (response.status !== 201) {
         const errorMsg = await getErrorMessage(response, 'خطا در ثبت سفارش در سرور');
         showToast(`خطا در ثبت سفارش: ${errorMsg}`, 'error');
+        return null;
       }
-    } catch (err) {
-      showToast('خطای شبکه در ارتباط با سرور', 'error');
+      const created = await response.json();
+      if (created?.success !== true || typeof created.id !== 'string' || !created.id.trim()) {
+        showToast('شناسه سفارش دریافت نشد. پیش از ارسال مجدد، فهرست سفارش‌ها را بررسی کنید.', 'error');
+        return null;
+      }
+      showToast(`سفارش با شناسه ${created.id} ثبت شد.`, 'success');
+      void refreshAllData();
+      return created.id;
+    } catch {
+      showToast('نتیجه ثبت سفارش مشخص نیست. پیش از ارسال مجدد، فهرست سفارش‌ها را بررسی کنید.', 'error');
+      return null;
+    } finally {
+      creatingOrder.current = false;
     }
   };
 
@@ -908,6 +965,32 @@ export default function App() {
     }
   };
 
+  // 1f. Apply Order-Specific Discount (Called by Sales Manager)
+  const handleApplyOrderDiscount = async (
+    orderId: string,
+    payload: { reason: string; items: Array<{ discountType: 'NONE' | 'PERCENT' | 'AMOUNT' | 'FINAL'; discountValue?: number }> }
+  ): Promise<boolean> => {
+    try {
+      const response = await fetch(`/api/orders/${orderId}/discount`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (response.ok) {
+        showToast('تخفیف موردی سفارش با موفقیت اعمال و در سابقه ثبت شد.', 'success');
+        refreshAllData();
+        return true;
+      } else {
+        const errorMsg = await getErrorMessage(response, 'خطا در اعمال تخفیف موردی');
+        showToast(`خطا: ${errorMsg}`, 'error');
+        return false;
+      }
+    } catch (err) {
+      showToast('خطای شبکه در اعمال تخفیف موردی', 'error');
+      return false;
+    }
+  };
+
   // 2. Approve Order (Called by Sales Manager)
   const handleApproveOrder = async (orderId: string) => {
     try {
@@ -972,10 +1055,19 @@ export default function App() {
   // 3b. Re-arrange priorities of approved orders (Called by Sales Manager)
   const handleUpdateAllOrders = async (updatedOrders: Order[]) => {
     try {
-      const sorted = updatedOrders.map((o, idx) => ({
-        id: o.id,
-        priorityIndex: idx
-      }));
+      const sorted = updatedOrders.map((o, idx) => {
+        const hasShippingCompany = Boolean(o.shippingCompanyId && String(o.shippingCompanyId).trim());
+        const canEditPriority =
+          o.status === 'APPROVED_BY_SALES' ||
+          (o.status === 'SENT_TO_FACTORY' && !hasShippingCompany);
+        const existingPriority = Number(o.priorityIndex ?? 0);
+        return {
+          id: o.id,
+          priorityIndex: canEditPriority
+            ? idx
+            : (Number.isSafeInteger(existingPriority) && existingPriority >= 0 ? existingPriority : 0)
+        };
+      });
 
       const response = await fetch('/api/orders/reorder-priorities', {
         method: 'PUT',
@@ -1355,24 +1447,6 @@ export default function App() {
     }
   };
 
-  // 5. Complete Loading and Dispatch Truck (Called by Factory Transport)
-  const handleDispatchOrder = async (orderId: string) => {
-    try {
-      const response = await fetch(`/api/orders/${orderId}/dispatch`, {
-        method: 'PATCH'
-      });
-
-      if (response.ok) {
-        showToast('کامیون فاکتور با موفقیت بارگیری شده و از درب حراست کارخانه ترخیص شد.', 'success');
-        refreshAllData();
-      } else {
-        const errorMsg = await getErrorMessage(response, 'خطا در ترخیص تریلی در سرور');
-        showToast(`خطا در ترخیص تریلی: ${errorMsg}`, 'error');
-      }
-    } catch (err) {
-      showToast('خطای شبکه در ارتباط با سرور', 'error');
-    }
-  };
 
   // 6. Complete Warehouse Loading & Issue Exit Permit (Called by Product Warehouse)
   const handleWarehouseLoad = async (orderId: string, warehouseData: any): Promise<boolean> => {
@@ -1804,7 +1878,7 @@ export default function App() {
                 orders={orders}
                 products={products}
                 agents={agents}
-                onCreateOrder={handleCreateOrder}
+                onCreateOrder={canCreateOrder && currentUser.role === 'REPRESENTATIVE' ? handleCreateOrder : undefined}
                 onCancelOrder={handleCancelOrder}
                 onEditOrder={handleEditOrder}
                 onUpdatePaymentTracking={handleUpdatePaymentTracking}
@@ -1822,6 +1896,9 @@ export default function App() {
 
             {activeRole === 'SALES_MANAGER' && (
               <ManagerDashboard
+                currentUser={currentUser}
+                readOnlyCommercial={currentUser.role !== 'SALES_MANAGER'}
+                onCreateOrder={canCreateOrder && currentUser.role === 'SALES_MANAGER' ? handleCreateOrder : undefined}
                 orders={orders}
                 products={products}
                 agents={agents}
@@ -1852,6 +1929,7 @@ export default function App() {
                 onDeletePermanentDriver={handleDeletePermanentDriver}
                 onApproveAllOrders={handleApproveAllOrders}
                 onDispatchAllToFactory={handleDispatchAllToFactory}
+                onApplyOrderDiscount={handleApplyOrderDiscount}
                 onSaveLocation={handleUpdateOrderLocation}
                 showToast={showToast}
                 askConfirm={askConfirm}
@@ -1866,7 +1944,6 @@ export default function App() {
                 permanentDrivers={permanentDrivers}
                 onAssignVehicle={handleAssignVehicle}
                 onRequestTransport={handleRequestTransport}
-                onDispatchOrder={handleDispatchOrder}
                 onSaveLocation={handleUpdateOrderLocation}
                 showToast={showToast}
                 askConfirm={askConfirm}

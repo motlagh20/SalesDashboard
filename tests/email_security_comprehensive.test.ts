@@ -7,7 +7,7 @@ import net from "node:net";
 import tls from "node:tls";
 import https from "node:https";
 import type http from "node:http";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   EmailEncryptionError,
   EmailValidationError,
@@ -153,6 +153,46 @@ function attachSmtpProtocol(
   });
 }
 
+function assertWindowsOwnerOnly(settingsPath: string): void {
+  const root = process.env.SystemRoot;
+  assert.ok(root && path.isAbsolute(root), "Windows security inspection unavailable");
+  const powershell = path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  // Check access and the descriptor on the same handle. No data reads, writes or ACL changes.
+  const check = `
+    $ErrorActionPreference = 'Stop'
+    try {
+      $file = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd()))
+      $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+      $stream = [IO.File]::Open($file, 'Open', 'ReadWrite', 'None')
+      try {
+        $bytes = $stream.GetAccessControl().GetSecurityDescriptorBinaryForm()
+        $sd = [Security.AccessControl.RawSecurityDescriptor]::new($bytes, 0)
+        $dacl = $sd.DiscretionaryAcl
+        if ($null -eq $user -or !$user.Equals($sd.Owner)) { exit 1 }
+        if (!($sd.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclPresent) -or
+            $null -eq $dacl -or $dacl.Count -eq 0) { exit 1 }
+
+        # Accept only ordinary owner allows, inherited or explicit. Reject even privileged exceptions.
+        $rights = 0
+        foreach ($ace in $dacl) {
+          if ($ace.AceType -ne [Security.AccessControl.AceType]::AccessAllowed -or
+              !$user.Equals($ace.SecurityIdentifier) -or
+              (([int]$ace.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -ne 0)) { exit 1 }
+          $rights = $rights -bor $ace.AccessMask
+        }
+        if (($rights -band 3) -ne 3) { exit 1 } # FILE_READ_DATA and FILE_WRITE_DATA
+      } finally { $stream.Dispose() }
+      [Console]::Write('owner-only')
+    } catch { exit 2 }
+  `;
+  const result = spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", check], {
+    input: Buffer.from(settingsPath, "utf8").toString("base64"),
+    encoding: "utf8", windowsHide: true, timeout: 10000
+  });
+  assert.ok(!result.error && result.status === 0 && result.stdout === "owner-only",
+    "Windows owner-only settings access not established");
+}
+
 describe("Email Service Comprehensive Security Suite (Encryption, SMTP TLS, Webhook SSRF)", () => {
   let tmpDir: string;
   let certPair: { key: Buffer; cert: Buffer };
@@ -268,8 +308,13 @@ describe("Email Service Comprehensive Security Suite (Encryption, SMTP TLS, Webh
       assert.equal(diskJson.smtpPasswordEncrypted.alg, "aes-256-gcm");
       assert.equal(diskJson.apiKeyEncrypted.alg, "aes-256-gcm");
 
-      const stat = fs.statSync(settingsPath);
-      assert.equal(stat.mode & 0o777, 0o600);
+      if (process.platform === "win32") {
+        assert.ok(fs.lstatSync(settingsPath).isFile(), "Expected a regular settings file");
+        assertWindowsOwnerOnly(settingsPath);
+      } else {
+        const stat = fs.statSync(settingsPath);
+        assert.equal(stat.mode & 0o777, 0o600);
+      }
 
       // Saving update with blank password must retain existing encrypted secret
       saveEmailSettings({ senderName: "Updated Name", smtpPassword: "" });
@@ -611,6 +656,11 @@ describe("Email Service Comprehensive Security Suite (Encryption, SMTP TLS, Webh
       const addr = httpsServer.address() as net.AddressInfo;
 
       try {
+        // Keep the certificate hostname while pinning the IPv4-only listener.
+        setDnsLookupOverrideForTesting(async (hostname) => {
+          if (hostname !== "localhost") throw new Error("Unexpected webhook fixture host");
+          return [{ address: "127.0.0.1", family: 4 }];
+        });
         setAllowPrivateWebhookForTesting(true);
         setWebhookTlsOptionsForTesting({ ca: certPair.cert, servername: "localhost" });
 
@@ -675,6 +725,7 @@ describe("Email Service Comprehensive Security Suite (Encryption, SMTP TLS, Webh
         assert.equal(hangRes.success, false);
         assert.ok(Date.now() - hangStart < 3000);
       } finally {
+        resetEmailModuleForTesting();
         httpsServer.close();
       }
     });

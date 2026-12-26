@@ -1,4 +1,5 @@
 import fs from "fs";
+import { spawnSync } from "node:child_process";
 import path from "path";
 import crypto from "crypto";
 import https from "https";
@@ -317,6 +318,87 @@ export function decryptSecret(payload: EncryptedSecretPayload, fieldName = "secr
   }
 }
 
+class WindowsSettingsWriteError extends EmailEncryptionError {
+  constructor() {
+    super("ذخیرهٔ امن تنظیمات ایمیل با دسترسی انحصاری مالک در ویندوز انجام نشد.");
+  }
+}
+
+// Windows ignores the POSIX mode for ACLs. Supply a protected DACL at CREATE_NEW,
+// then inspect the exclusive handle before giving that same handle any data.
+const WINDOWS_PRIVATE_SETTINGS_WRITER = `
+  $ErrorActionPreference = 'Stop'
+  $created = $false
+  try {
+    $parts = [Console]::In.ReadToEnd().Split(':')
+    if ($parts.Length -ne 3 -or $parts[2] -cne 'END') { throw 'input' }
+    $file = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[0]))
+    $data = [Convert]::FromBase64String($parts[1])
+    $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    if ($null -eq $owner -or $data.Length -eq 0) { throw 'input' }
+    $rights = [Security.AccessControl.FileSystemRights]'Read, Write, Delete, Synchronize'
+    $security = [Security.AccessControl.FileSecurity]::new()
+    $security.SetOwner($owner)
+    $security.SetAccessRuleProtection($true, $false)
+    $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+      $owner, $rights, [Security.AccessControl.AccessControlType]::Allow))
+    $stream = [IO.FileStream]::new($file, [IO.FileMode]::CreateNew, $rights,
+      [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $security)
+    $created = $true
+    try {
+      $acl = $stream.GetAccessControl()
+      $sd = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+      $dacl = $sd.DiscretionaryAcl
+      if (!$owner.Equals($sd.Owner) -or !$acl.AreAccessRulesProtected -or
+          $null -eq $dacl -or $dacl.Count -ne 1) { throw 'descriptor' }
+      $ace = $dacl[0]
+      if ($ace.AceType -ne [Security.AccessControl.AceType]::AccessAllowed -or
+          [int]$ace.AceFlags -ne 0 -or !$owner.Equals($ace.SecurityIdentifier) -or
+          $ace.AccessMask -ne [int]$rights) { throw 'permissions' }
+      # Let the parent identify our temp file even if the write times out.
+      [Console]::Write('private:')
+      [Console]::Out.Flush()
+      $stream.Write($data, 0, $data.Length)
+      $stream.Flush($true)
+    } finally { $stream.Dispose() }
+    [Console]::Write('ready')
+  } catch {
+    if ($created) { [IO.File]::Delete($file) }
+    exit 1
+  }
+`;
+
+function writeWindowsSettingsAtomic(filePath: string, serialized: string): void {
+  const root = process.env.SystemRoot;
+  if (!root || !/^[A-Za-z]:[\\/]/.test(root)) throw new WindowsSettingsWriteError();
+  const powershell = path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const tmp = `${path.resolve(filePath)}.tmp.${crypto.randomBytes(16).toString("hex")}`;
+  // The command is constant. Neither paths nor settings enter command arguments,
+  // and the child must not inherit application credentials or encryption keys.
+  try {
+    const result = spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_PRIVATE_SETTINGS_WRITER], {
+      input: `${Buffer.from(tmp).toString("base64")}:${Buffer.from(serialized).toString("base64")}:END`,
+      env: { SystemRoot: root, WINDIR: root }, cwd: path.dirname(powershell),
+      encoding: "utf8", windowsHide: true, timeout: 10000, shell: false
+    });
+    try {
+      if (result.error || result.status !== 0 || result.stdout !== "private:ready") {
+        throw new WindowsSettingsWriteError();
+      }
+      // Same-directory rename keeps the new file's protected DACL. File.Replace
+      // would instead merge security metadata from the old destination.
+      fs.renameSync(tmp, filePath);
+    } catch (err) {
+      // Never delete a pre-existing path if CreateNew failed.
+      if (result.stdout?.startsWith("private:")) fs.rmSync(tmp, { force: true });
+      throw err;
+    }
+  } catch {
+    // Never propagate PowerShell diagnostics, paths or the serialized payload.
+    throw new WindowsSettingsWriteError();
+  }
+}
+
 function writeStoredSettingsAtomic(stored: StoredEmailSettings): void {
   const filePath = getSettingsFilePath();
   const dir = path.dirname(filePath);
@@ -342,8 +424,12 @@ function writeStoredSettingsAtomic(stored: StoredEmailSettings): void {
     customHeaders: stored.customHeaders || ""
   };
 
-  const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
   const serialized = JSON.stringify(persistPayload, null, 2);
+  if (process.platform === "win32") {
+    return writeWindowsSettingsAtomic(filePath, serialized);
+  }
+
+  const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
   fs.writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
   try {
     fs.chmodSync(tmpPath, 0o600);
@@ -413,12 +499,16 @@ function loadStoredSettingsRaw(): StoredEmailSettings {
       delete merged.apiKey;
       try {
         writeStoredSettingsAtomic(merged);
-      } catch {}
+      } catch (err) {
+        if (err instanceof WindowsSettingsWriteError) throw err;
+      }
     }
 
     cachedStoredSettings = merged;
     return { ...merged };
   } catch (err: any) {
+    // A failed secure migration must not populate the cache or look like an empty file.
+    if (err instanceof WindowsSettingsWriteError) throw err;
     console.warn("⚠️ [Email] Could not parse email_settings.json cleanly.");
     cachedStoredSettings = baseline;
     return { ...baseline };

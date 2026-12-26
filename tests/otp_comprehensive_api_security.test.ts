@@ -266,9 +266,8 @@ describe("Comprehensive End-to-End API Security Test Suite (All 6 Findings)", ()
         return [[{ 1: 1 }], []];
       }
 
-      if (/SELECT\s+\*\s+FROM\s+app_users\s+WHERE\s+phoneNumber\s*=\s*\?\s*OR\s*username\s*=\s*\?\s*OR\s*agentCode\s*=\s*\?/i.test(cleanSql)) {
-        const key = values[0];
-        if (key === testPhone || key === "test_user") {
+      if (/^SELECT \* FROM app_users WHERE phoneNumber\s*=\s*\?$/i.test(cleanSql)) {
+        if (values.length === 1 && values[0] === testPhone) {
           return [[{
             id: "usr-e2e-1",
             username: "test_user",

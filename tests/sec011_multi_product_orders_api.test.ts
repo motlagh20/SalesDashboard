@@ -324,24 +324,24 @@ class IsolatedOrderDbPool {
       return [this.users.filter((u) => u.id === params[0]), []];
     }
 
-    if (/^SELECT id, name(?:, isEnabled)? FROM products WHERE id = \?(?: FOR UPDATE)?$/i.test(q)) {
-      return [this.products.filter((p) => p.id === params[0]).map((p) => ({ id: p.id, name: p.name, isEnabled: p.isEnabled })), []];
+    if (/^SELECT id, name(?:, pricePerUnit)?(?:, isEnabled)? FROM products WHERE id = \?(?: FOR UPDATE)?$/i.test(q)) {
+      return [this.products.filter((p) => p.id === params[0]).map((p) => ({ id: p.id, name: p.name, pricePerUnit: p.pricePerUnit, isEnabled: p.isEnabled })), []];
     }
-    if (/^SELECT id, name(?:, isEnabled)? FROM products WHERE name = \?(?: FOR UPDATE)?$/i.test(q)) {
-      return [this.products.filter((p) => p.name === params[0]).map((p) => ({ id: p.id, name: p.name, isEnabled: p.isEnabled })), []];
+    if (/^SELECT id, name(?:, pricePerUnit)?(?:, isEnabled)? FROM products WHERE name = \?(?: FOR UPDATE)?$/i.test(q)) {
+      return [this.products.filter((p) => p.name === params[0]).map((p) => ({ id: p.id, name: p.name, pricePerUnit: p.pricePerUnit, isEnabled: p.isEnabled })), []];
     }
-    if (/^SELECT id, name(?:, isEnabled)? FROM products WHERE id IN \(\?\)(?: FOR UPDATE)?$/i.test(q)) {
+    if (/^SELECT id, name(?:, pricePerUnit)?(?:, isEnabled)? FROM products WHERE id IN \(\?\)(?: FOR UPDATE)?$/i.test(q)) {
       const idSet = new Set(Array.isArray(params[0]) ? params[0] : [params[0]]);
-      return [this.products.filter((p) => idSet.has(p.id)).map((p) => ({ id: p.id, name: p.name, isEnabled: p.isEnabled })), []];
+      return [this.products.filter((p) => idSet.has(p.id)).map((p) => ({ id: p.id, name: p.name, pricePerUnit: p.pricePerUnit, isEnabled: p.isEnabled })), []];
     }
     if (/^SELECT \* FROM products$/i.test(q)) {
       return [this.products, []];
     }
 
     if (
-      /^SELECT \* FROM orders WHERE id = \?$/i.test(q) ||
-      /^SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = \?$/i.test(q) ||
-      /^SELECT status, agentCode, shippingCompanyId FROM orders WHERE id = \?$/i.test(q)
+      /^SELECT \* FROM orders WHERE id = \?(?: FOR UPDATE)?$/i.test(q) ||
+      /^SELECT id, status, agentCode, shippingCompanyId(?:, hasPendingEdit)?(?:, securityDetained)? FROM orders WHERE id = \?(?: FOR UPDATE)?$/i.test(q) ||
+      /^SELECT status, agentCode, shippingCompanyId FROM orders WHERE id = \?(?: FOR UPDATE)?$/i.test(q)
     ) {
       return [this.orders.filter((o) => o.id === params[0]).map((o) => ({ ...o })), []];
     }
@@ -765,15 +765,15 @@ describe("SEC-011 Multi-Product Orders API — Complete 19-Scenario Hardening Su
       ...baseOrderMeta,
       itemsJson: [
         { id: "p-1", q: 10, p: 125000.75 },
-        { id: "p-2", q: 20, p: 0 }
+        { id: "p-2", q: 20, p: 1 }
       ]
     });
     assert.equal(okDecimal.status, 201);
     const saved = JSON.parse(pool.orders[0].itemsJson || "[]");
-    assert.equal(saved[0].p, 125000.75);
-    assert.equal(saved[1].p, 0);
+    assert.equal(saved[0].p, 125000);
+    assert.equal(saved[1].p, 165000.75);
 
-    for (const badPrice of [-0.01, -500, "NaN", "Infinity", "abc", true]) {
+    for (const badPrice of [0, -0.01, -500, "NaN", "Infinity", "abc", true]) {
       const failRes = await apiRequest(baseUrl, "POST", "/api/orders", rep101Token, {
         ...baseOrderMeta,
         itemsJson: [{ id: "p-1", q: 10, p: badPrice }]
@@ -794,7 +794,7 @@ describe("SEC-011 Multi-Product Orders API — Complete 19-Scenario Hardening Su
     assert.equal(pool.orders.length, 1);
     assert.equal(pool.orders[0].productId, "p-1");
     assert.equal(pool.orders[0].quantity, 75);
-    assert.equal(pool.orders[0].itemsJson, null);
+    assert.equal(pool.orders[0].itemsJson, JSON.stringify([{ id: "p-1", q: 75, p: 125000 }]));
   });
 
   it("Scenario 13, 14, 15 & 16: validates multi-product PATCH /edit (accepts valid, rejects fractional/mismatch/missing/disabled)", async () => {
@@ -1289,6 +1289,185 @@ describe("SEC-011 Multi-Product Orders API — Complete 19-Scenario Hardening Su
     assert.equal(pool.orderHistory.length, 0);
     assert.equal(pool.txStats.rollbacks, 1);
     assert.equal(pool.txStats.commits, 0);
+  });
+
+  it("Scenario 20: STRICT_SUSPEND blocks workflow progress while a pending edit awaits manager review", async () => {
+    const createRes = await apiRequest(baseUrl, "POST", "/api/orders", rep101Token, {
+      ...baseOrderMeta,
+      productId: "p-1",
+      productName: "تایل گچی ساده ۶۰×۶۰",
+      quantity: 100
+    });
+    assert.equal(createRes.status, 201);
+    const orderId = pool.orders[0].id;
+
+    const approveRes = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/approve`, mgrToken);
+    assert.equal(approveRes.status, 200);
+    assert.equal(pool.orders[0].status, "APPROVED_BY_SALES");
+
+    const noPendingApprove = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/approve-edit`, mgrToken);
+    assert.equal(noPendingApprove.status, 400);
+    const noPendingReject = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/reject-edit`, mgrToken);
+    assert.equal(noPendingReject.status, 400);
+
+    const editRes1 = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/edit`, rep101Token, {
+      productId: "p-1",
+      quantity: 80,
+      itemsJson: [{ id: "p-1", q: 80 }]
+    });
+    assert.equal(editRes1.status, 200);
+    assert.equal(pool.orders[0].hasPendingEdit, 1);
+
+    const blockedDispatchFactory = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/dispatch-factory`, mgrToken, {});
+    assert.equal(blockedDispatchFactory.status, 403);
+    assert.equal(pool.orders[0].status, "APPROVED_BY_SALES");
+
+    const blockedBulkDispatch = await apiRequest(baseUrl, "POST", "/api/orders/bulk-dispatch", mgrToken, {});
+    assert.equal(blockedBulkDispatch.status, 200);
+    assert.equal(blockedBulkDispatch.data.count, 0);
+    assert.equal(pool.orders[0].status, "APPROVED_BY_SALES");
+
+    const rejectEditRes = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/reject-edit`, mgrToken);
+    assert.equal(rejectEditRes.status, 200);
+    assert.equal(pool.orders[0].hasPendingEdit, 0);
+    assert.equal(pool.orders[0].status, "APPROVED_BY_SALES");
+
+    const editRes2 = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/edit`, rep101Token, {
+      productId: "p-1",
+      quantity: 70,
+      itemsJson: [{ id: "p-1", q: 70 }]
+    });
+    assert.equal(editRes2.status, 200);
+    assert.equal(pool.orders[0].hasPendingEdit, 1);
+
+    const approveEditRes = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/approve-edit`, mgrToken);
+    assert.equal(approveEditRes.status, 200);
+    assert.equal(pool.orders[0].hasPendingEdit, 0);
+    assert.equal(pool.orders[0].quantity, 70);
+
+    const dispatchFactoryRes = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/dispatch-factory`, mgrToken, {});
+    assert.equal(dispatchFactoryRes.status, 200);
+    assert.equal(pool.orders[0].status, "SENT_TO_FACTORY");
+  });
+
+  it("Scenario 21 (O-10): rejects zero catalog price and zero client item price", async () => {
+    pool.products.push({ id: "p-zero", name: "محصول با قیمت صفر", category: "تست", pricePerUnit: 0, unit: "عدد", isEnabled: 1 });
+
+    const zeroCatalog = await apiRequest(baseUrl, "POST", "/api/orders", rep101Token, {
+      ...baseOrderMeta,
+      productId: "p-zero",
+      productName: "محصول با قیمت صفر",
+      quantity: 10
+    });
+    assert.equal(zeroCatalog.status, 400);
+    assert.equal(pool.orders.length, 0);
+
+    const zeroClientPrice = await apiRequest(baseUrl, "POST", "/api/orders", rep101Token, {
+      ...baseOrderMeta,
+      itemsJson: [{ id: "p-1", q: 10, p: 0 }]
+    });
+    assert.equal(zeroClientPrice.status, 400);
+    assert.equal(pool.orders.length, 0);
+
+    const valid = await apiRequest(baseUrl, "POST", "/api/orders", rep101Token, {
+      ...baseOrderMeta,
+      itemsJson: [{ id: "p-1", q: 10, p: 1 }]
+    });
+    assert.equal(valid.status, 201);
+    assert.equal(JSON.parse(pool.orders[0].itemsJson || "[]")[0].p, 125000);
+  });
+
+  it("Scenario 22: SALES_MANAGER applies order-specific discount (PERCENT/AMOUNT/FINAL) with audit history and guards", async () => {
+    const createRes = await apiRequest(baseUrl, "POST", "/api/orders", rep101Token, {
+      ...baseOrderMeta,
+      productId: "p-1",
+      productName: "تایل گچی ساده ۶۰×۶۰",
+      quantity: 10
+    });
+    assert.equal(createRes.status, 201);
+    const orderId = pool.orders[0].id;
+    const approveRes = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/approve`, mgrToken);
+    assert.equal(approveRes.status, 200);
+
+    const repAttempt = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/discount`, rep101Token, {
+      reason: "دسترسی غیرمجاز",
+      items: [{ discountType: "PERCENT", discountValue: 10 }]
+    });
+    assert.equal(repAttempt.status, 403);
+
+    const invalidPayloads = [
+      { reason: "   ", items: [{ discountType: "PERCENT", discountValue: 10 }] },
+      { reason: "تست", items: [{ discountType: "BOGUS", discountValue: 10 }] },
+      { reason: "تست", items: [{ discountType: "PERCENT", discountValue: 100 }] },
+      { reason: "تست", items: [{ discountType: "AMOUNT", discountValue: 125000 }] },
+      { reason: "تست", items: [{ discountType: "FINAL", discountValue: 0 }] },
+      { reason: "تست", items: [] }
+    ];
+    for (const payload of invalidPayloads) {
+      const res = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/discount`, mgrToken, payload);
+      assert.equal(res.status, 400, JSON.stringify(payload));
+    }
+    assert.equal(JSON.parse(pool.orders[0].itemsJson || "[]")[0].p, 125000);
+
+    const percentRes = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/discount`, mgrToken, {
+      reason: "تخفیف قرارداد سالانه",
+      items: [{ discountType: "PERCENT", discountValue: 10 }]
+    });
+    assert.equal(percentRes.status, 200);
+    const afterPercent = JSON.parse(pool.orders[0].itemsJson || "[]");
+    assert.equal(afterPercent[0].bp, 125000);
+    assert.equal(afterPercent[0].p, 112500);
+    assert.equal(afterPercent[0].dt, "PERCENT");
+    assert.equal(afterPercent[0].dv, 10);
+    assert.equal(pool.orders[0].status, "APPROVED_BY_SALES");
+    assert.ok((pool.orderHistory[pool.orderHistory.length - 1].comment || "").includes("تخفیف قرارداد سالانه"));
+
+    const amountRes = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/discount`, mgrToken, {
+      reason: "تخفیف حمل",
+      items: [{ discountType: "AMOUNT", discountValue: 25000 }]
+    });
+    assert.equal(amountRes.status, 200);
+    assert.equal(JSON.parse(pool.orders[0].itemsJson || "[]")[0].p, 100000);
+
+    const finalRes = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/discount`, mgrToken, {
+      reason: "قیمت ویژه",
+      items: [{ discountType: "FINAL", discountValue: 95000.5 }]
+    });
+    assert.equal(finalRes.status, 200);
+    assert.equal(JSON.parse(pool.orders[0].itemsJson || "[]")[0].p, 95000.5);
+
+    const noneRes = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/discount`, mgrToken, {
+      reason: "لغو تخفیف موردی",
+      items: [{ discountType: "NONE" }]
+    });
+    assert.equal(noneRes.status, 200);
+    const afterNone = JSON.parse(pool.orders[0].itemsJson || "[]");
+    assert.equal(afterNone[0].bp, 125000);
+    assert.equal(afterNone[0].p, 125000);
+    assert.equal(afterNone[0].dt, undefined);
+
+    const editRes = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/edit`, rep101Token, {
+      productId: "p-1",
+      quantity: 8,
+      itemsJson: [{ id: "p-1", q: 8 }]
+    });
+    assert.equal(editRes.status, 200);
+    const blockedByPending = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/discount`, mgrToken, {
+      reason: "تست",
+      items: [{ discountType: "NONE" }]
+    });
+    assert.equal(blockedByPending.status, 409);
+    const rejectEditRes = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/reject-edit`, mgrToken);
+    assert.equal(rejectEditRes.status, 200);
+
+    const dispatchFactoryRes = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/dispatch-factory`, mgrToken, {});
+    assert.equal(dispatchFactoryRes.status, 200);
+    assert.equal(pool.orders[0].status, "SENT_TO_FACTORY");
+    const lateDiscountRes = await apiRequest(baseUrl, "PATCH", `/api/orders/${orderId}/discount`, mgrToken, {
+      reason: "تخفیف پس از ارسال به کارخانه",
+      items: [{ discountType: "PERCENT", discountValue: 5 }]
+    });
+    assert.equal(lateDiscountRes.status, 403);
   });
 });
 

@@ -228,7 +228,8 @@ export default function WarehouseDashboard({
         loadedAt: new Date().toISOString(),
         warehouseNotes: warehouseNotes.trim() ? `${warehouseNotes.trim()} [ثبت شده در تاریخ: ${loadingDate} ساعت ${loadingTime}]` : `بارگیری در تاریخ ${loadingDate} ساعت ${loadingTime}`,
         productionBatch: productionBatch.trim() || undefined,
-        packageQualityConfirmed: true,
+        packageQualityConfirmed,
+        strappingConfirmed,
         packagingType: selectedOrderForLoading.isExportOrder ? 'PALLET' : 'BULK'
       };
 

@@ -489,12 +489,12 @@ export function normalizeRole(role: string): string {
 }
 
 /**
- * Checks whether userRole has access to one of allowedRoles
+ * Checks whether userRole has access to one of allowedRoles.
+ * Strictly matches explicit allowedRoles without any wildcard bypass.
  */
 export function hasRole(userRole: string, allowedRoles: string[]): boolean {
   const normUser = normalizeRole(userRole);
-  // SYSTEM_ADMIN has access to everything
-  if (normUser === "SYSTEM_ADMIN") return true;
+  if (!normUser) return false;
   const normAllowed = allowedRoles.map(normalizeRole);
   return normAllowed.includes(normUser);
 }
@@ -871,6 +871,15 @@ export function stripPricesFromItemsJson(itemsJson: any): any {
     delete copy.price;
     delete copy.unitPrice;
     delete copy.totalPrice;
+    delete copy.bp;
+    delete copy.basePrice;
+    delete copy.basePricePerUnit;
+    delete copy.dt;
+    delete copy.dv;
+    delete copy.dr;
+    delete copy.discountType;
+    delete copy.discountValue;
+    delete copy.discountReason;
     return copy;
   };
 
@@ -916,6 +925,12 @@ export function sanitizeStatusHistoryForRole(history: any, role: string): any[] 
       comment.includes("مستندات پرداخت")
     ) {
       cleanComment = "بروزرسانی مستندات مالی سفارش";
+    }
+    if (
+      comment.includes("اعمال تخفیف موردی") ||
+      comment.includes("عدم اعمال/حذف تخفیف موردی")
+    ) {
+      cleanComment = "بروزرسانی مالی سفارش";
     }
     if (role === "SECURITY_GATE" && (comment.includes("خریدار") || comment.includes("تماس"))) {
       cleanComment = "بروزرسانی مشخصات تجاری سفارش";
@@ -1004,7 +1019,8 @@ export function sanitizeOrderForRole(order: any, user?: Express.Request['user'])
         warehouseKeeperName: wh.warehouseKeeperName ?? null,
         loadedAt: wh.loadedAt ?? null,
         productionBatch: wh.productionBatch ?? null,
-        packageQualityConfirmed: Boolean(wh.packageQualityConfirmed)
+        packageQualityConfirmed: Boolean(wh.packageQualityConfirmed),
+        strappingConfirmed: Boolean(wh.strappingConfirmed)
       };
     }
     if (copy.itemsJson !== undefined && copy.itemsJson !== null) {
@@ -1179,7 +1195,7 @@ export function checkPermanentDriverOwnership(
     return { allowed: false, status: 404, message: "راننده مورد نظر یافت نشد." };
   }
   const role = normalizeRole(user.role);
-  if (role === "SYSTEM_ADMIN" || role === "SALES_MANAGER" || role === "FACTORY_TRANSPORT") {
+  if (role === "SALES_MANAGER" || role === "FACTORY_TRANSPORT") {
     return { allowed: true, status: 200, message: "مجاز" };
   }
   if (role === "SHIPPING_COMPANY") {
@@ -1207,8 +1223,15 @@ export function checkOrderStageForMutation(
     return { allowed: false, status: 401, message: "احراز هویت الزامی است." };
   }
   const role = normalizeRole(user.role);
+  if (role === "SYSTEM_ADMIN") {
+    return {
+      allowed: false,
+      status: 403,
+      message: "مدیر فنی سیستم مجاز به انجام عملیات نوشتاری یا تغییر مراحل کاری سفارش‌ها نمی‌باشد.",
+    };
+  }
   const currentStatus = String(orderStatus || "").trim().toUpperCase();
-  const isManagement = role === "SYSTEM_ADMIN" || role === "SALES_MANAGER";
+  const isManagement = role === "SALES_MANAGER";
   const allowedList = isManagement && allowedStatusesByRole.management
     ? allowedStatusesByRole.management
     : allowedStatusesByRole.default;
@@ -1226,14 +1249,16 @@ export function checkOrderStageForMutation(
 /**
  * Validates whether the authenticated user has permission to access or modify a specific order.
  * Enforces BOTH object ownership AND workflow stage restrictions per role:
- * - SYSTEM_ADMIN and SALES_MANAGER: full oversight across all orders and stages.
+ * - SALES_MANAGER: full oversight across all orders and stages (read & write).
+ * - SYSTEM_ADMIN: read-only oversight across all orders (`mode: "read"` default); denied on non-technical writes (`mode: "write"`).
  * - REPRESENTATIVE: strictly restricted to orders matching their authorized agentCode.
  * - SHIPPING_COMPANY: strictly restricted to orders matching their authorized shippingCompanyId AND operational shipping stages.
  * - FACTORY_TRANSPORT / PRODUCT_WAREHOUSE / SECURITY_GATE: strictly restricted to orders in workflow stages allowed for their role.
  */
 export function checkOrderOwnership(
   order: { agentCode?: string | null; shippingCompanyId?: string | null; status?: string | null } | undefined | null,
-  user: Express.Request['user']
+  user: Express.Request['user'],
+  options?: { mode?: "read" | "write" }
 ): { allowed: boolean; status: number; message: string } {
   if (!user) {
     return { allowed: false, status: 401, message: "احراز هویت الزامی است." };
@@ -1244,9 +1269,22 @@ export function checkOrderOwnership(
   }
 
   const role = normalizeRole(user.role);
+  const mode = options?.mode === "write" ? "write" : "read";
 
-  // Management roles have full administrative oversight
-  if (role === "SYSTEM_ADMIN" || role === "SALES_MANAGER") {
+  // Sales Manager has full administrative oversight (read & write)
+  if (role === "SALES_MANAGER") {
+    return { allowed: true, status: 200, message: "مجاز" };
+  }
+
+  // SYSTEM_ADMIN retains read-only oversight, but is denied commercial/operational mutations
+  if (role === "SYSTEM_ADMIN") {
+    if (mode === "write") {
+      return {
+        allowed: false,
+        status: 403,
+        message: "مدیر فنی سیستم مجاز به انجام عملیات تجاری یا عملیاتی روی سفارش‌ها نمی‌باشد.",
+      };
+    }
     return { allowed: true, status: 200, message: "مجاز" };
   }
 

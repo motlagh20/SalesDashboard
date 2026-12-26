@@ -279,11 +279,32 @@ export interface CompactOrderItem {
   p?: number;
 }
 
+// Schema-aligned numeric bounds (MySQL/MariaDB column limits)
+// orders.quantity and products.defaultQuantity are INT (signed, max 2147483647).
+const MAX_ORDER_QUANTITY = 2147483647;
+// products.pricePerUnit is DECIMAL(15,2) (13 integer digits + 2 decimals).
+const MAX_CATALOG_UNIT_PRICE = 9999999999999.99;
+// products.conversionRatio is DECIMAL(10,2) (8 integer digits + 2 decimals).
+const MAX_PRODUCT_CONVERSION_RATIO = 99999999.99;
+// products.imageUrl and orders.paymentReceiptUrl are LONGTEXT columns; the UI
+// uploads base64 data URLs (product image up to 2MB, payment receipt up to 5MB).
+const MAX_STORED_MEDIA_URL_LENGTH = 8000000;
+// Rounds monetary values to the 2 decimal places stored by DECIMAL(15,2) columns
+// so dev/MockPool data matches MariaDB rounding behavior.
+function roundToTwoDecimals(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+// Generates collision-resistant entity IDs: prefix + timestamp + 8 hex chars of CSPRNG.
+function generateUniqueId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+}
+
 function parsePositiveIntegerQuantity(val: any, fieldName: string): number {
   if (typeof val === "boolean" || (typeof val === "object" && val !== null)) {
     throw ApiError.badRequest(`مقدار فیلد ${fieldName} باید عدد صحیح مثبت باشد.`);
   }
-  const parsed = validateNumber(val, fieldName, { min: 1, integer: true, required: true });
+  const parsed = validateNumber(val, fieldName, { min: 1, max: MAX_ORDER_QUANTITY, integer: true, required: true });
   if (!Number.isSafeInteger(parsed)) {
     throw ApiError.badRequest(`مقدار فیلد ${fieldName} خارج از محدوده عدد صحیح امن (Safe Integer) است.`);
   }
@@ -377,7 +398,7 @@ export function parseAndValidateOrderItems(itemsInput: any): CompactOrderItem[] 
         return null;
       }
       try {
-        entry.p = validateNumber(rawPrice, "قیمت قلم سفارش", { min: 0, required: true });
+        entry.p = validateNumber(rawPrice, "قیمت قلم سفارش", { min: 0, max: MAX_CATALOG_UNIT_PRICE, required: true });
       } catch {
         return null;
       }
@@ -415,16 +436,38 @@ export function extractPrimaryItemFromItemsJson(itemsJson: string | null): { id:
   return parsed && parsed.length > 0 ? parsed[0] : null;
 }
 
+function parseCatalogUnitPrice(rawPrice: any): number {
+  if (
+    rawPrice === null ||
+    rawPrice === undefined ||
+    typeof rawPrice === "boolean" ||
+    (typeof rawPrice === "object" && rawPrice !== null)
+  ) {
+    throw ApiError.badRequest("قیمت کاتالوگ محصول نامعتبر یا ثبت‌نشده است و امکان ثبت در سفارش وجود ندارد.");
+  }
+  let parsedPrice: number;
+  try {
+    parsedPrice = roundToTwoDecimals(validateNumber(rawPrice, "قیمت کاتالوگ محصول", { min: 0, max: MAX_CATALOG_UNIT_PRICE, required: true }));
+  } catch {
+    throw ApiError.badRequest("قیمت کاتالوگ محصول نامعتبر یا ثبت‌نشده است و امکان ثبت در سفارش وجود ندارد.");
+  }
+  if (parsedPrice <= 0) {
+    throw ApiError.badRequest("قیمت کاتالوگ محصول باید بزرگ‌تر از صفر باشد؛ قیمت صفر برای اقلام سفارش مجاز نیست.");
+  }
+  return parsedPrice;
+}
+
 /**
  * Validates that every referenced product ID exists in the catalog AND is enabled (isEnabled = 1).
  * Deduplicates product IDs cleanly for querying while supporting duplicate items in an order.
  * Supports transactional row locking (SELECT ... FOR UPDATE) when running inside a DB transaction.
+ * Also returns the validated catalog unit price so order writes never trust client-supplied prices.
  */
 export async function validateOrderProductsInCatalog(
   dbOrConn: any,
   productIds: string[],
   options: { lockForUpdate?: boolean } = {}
-): Promise<Map<string, { id: string; name: string; isEnabled: number }>> {
+): Promise<Map<string, { id: string; name: string; pricePerUnit: number; isEnabled: number }>> {
   const normalizedIds: string[] = [];
   for (const rawId of productIds) {
     if (typeof rawId !== 'string') {
@@ -443,33 +486,42 @@ export async function validateOrderProductsInCatalog(
   }
 
   const sql = options.lockForUpdate
-    ? "SELECT id, name, isEnabled FROM products WHERE id IN (?) FOR UPDATE"
-    : "SELECT id, name, isEnabled FROM products WHERE id IN (?)";
+    ? "SELECT id, name, pricePerUnit, isEnabled FROM products WHERE id IN (?) FOR UPDATE"
+    : "SELECT id, name, pricePerUnit, isEnabled FROM products WHERE id IN (?)";
 
   const [rows] = await dbOrConn.query(sql, [uniqueIds]) as any[];
-  const catalogMap = new Map<string, { id: string; name: string; isEnabled: number }>();
+  const rawCatalogMap = new Map<string, { id: string; name: string; rawPricePerUnit: any; isEnabled: number }>();
 
   if (Array.isArray(rows)) {
     for (const row of rows) {
       if (!row || !row.id) continue;
       const rowId = String(row.id).trim();
       const isEnabledVal = row.isEnabled === true || Number(row.isEnabled) === 1 ? 1 : 0;
-      catalogMap.set(rowId, {
+      rawCatalogMap.set(rowId, {
         id: rowId,
         name: String(row.name || '').trim(),
+        rawPricePerUnit: row.pricePerUnit,
         isEnabled: isEnabledVal
       });
     }
   }
 
+  const catalogMap = new Map<string, { id: string; name: string; pricePerUnit: number; isEnabled: number }>();
   for (const reqId of uniqueIds) {
-    const found = catalogMap.get(reqId);
+    const found = rawCatalogMap.get(reqId);
     if (!found || !found.name) {
       throw ApiError.badRequest("یک یا چند محصول انتخاب‌شده در کاتالوگ محصولات یافت نشد. لطفاً محصولات معتبر انتخاب کنید.");
     }
     if (found.isEnabled !== 1) {
       throw ApiError.badRequest("یک یا چند محصول انتخاب‌شده در حال حاضر غیرفعال است و امکان ثبت در سفارش وجود ندارد.");
     }
+    const pricePerUnit = parseCatalogUnitPrice(found.rawPricePerUnit);
+    catalogMap.set(reqId, {
+      id: found.id,
+      name: found.name,
+      pricePerUnit,
+      isEnabled: found.isEnabled
+    });
   }
 
   return catalogMap;
@@ -480,7 +532,7 @@ export interface ValidatedOrderItemsResult {
   compactedItemsJson: string;
   primaryProductId: string;
   totalQuantity: number;
-  catalogMap: Map<string, { id: string; name: string; isEnabled: number }>;
+  catalogMap: Map<string, { id: string; name: string; pricePerUnit: number; isEnabled: number }>;
 }
 
 /**
@@ -504,6 +556,12 @@ export async function validateOrderItemsAndQuantity(
   const parsedItems = parseAndValidateOrderItems(input.itemsJson);
   if (!parsedItems || parsedItems.length === 0) {
     throw ApiError.badRequest(input.invalidItemsMessage || "اقلام سفارش (itemsJson) نامعتبر یا فاقد محصول معتبر هستند.");
+  }
+
+  for (const item of parsedItems) {
+    if (item.p !== undefined && item.p <= 0) {
+      throw ApiError.badRequest("قیمت اقلام سفارش باید بزرگ‌تر از صفر باشد؛ قیمت صفر مجاز نیست.");
+    }
   }
 
   const primaryItem = parsedItems[0];
@@ -547,9 +605,15 @@ export async function validateOrderItemsAndQuantity(
     { lockForUpdate: options.lockForUpdate }
   );
 
+  const catalogPricedItems: CompactOrderItem[] = parsedItems.map((item) => ({
+    id: item.id,
+    q: item.q,
+    p: catalogMap.get(item.id)!.pricePerUnit
+  }));
+
   return {
-    parsedItems,
-    compactedItemsJson: JSON.stringify(parsedItems),
+    parsedItems: catalogPricedItems,
+    compactedItemsJson: JSON.stringify(catalogPricedItems),
     primaryProductId: primaryItem.id,
     totalQuantity: itemsSum,
     catalogMap
@@ -565,7 +629,7 @@ export async function resolveOrderProductsForCreate(
     throw ApiError.badRequest("شناسه محصول در صورت ارسال باید یک رشته معتبر باشد.");
   }
   const rawPid = sanitizeString(input.productId, { maxLength: 50, fieldName: "شناسه محصول" });
-  const rawPname = sanitizeString(input.productName, { maxLength: 200, fieldName: "نام محصول" });
+  const rawPname = sanitizeString(input.productName, { maxLength: 150, fieldName: "نام محصول" });
   const hasItemsInput =
     input.itemsJson !== undefined &&
     input.itemsJson !== null &&
@@ -599,24 +663,27 @@ export async function resolveOrderProductsForCreate(
 
   const validatedQuantity = parsePositiveIntegerQuantity(input.quantity, "تعداد یا متراژ سفارش");
 
-  // Rule 7: Single-product path when itemsJson is legitimately omitted
+  // Rule 7: Single-product path when itemsJson is legitimately omitted — store catalog price snapshot
   if (rawPid) {
     const catalogMap = await validateOrderProductsInCatalog(dbOrConn, [rawPid], {
       lockForUpdate: options.lockForUpdate
     });
     const catalogProduct = catalogMap.get(rawPid)!;
+    const singleItemSnapshot: CompactOrderItem[] = [
+      { id: rawPid, q: validatedQuantity, p: catalogProduct.pricePerUnit }
+    ];
     return {
       productId: rawPid,
       productName: boundProductNameForSchema(rawPname || catalogProduct.name),
-      itemsJson: null,
+      itemsJson: JSON.stringify(singleItemSnapshot),
       quantity: validatedQuantity
     };
   }
 
   if (rawPname && !rawPid) {
     const sql = options.lockForUpdate
-      ? "SELECT id, name, isEnabled FROM products WHERE name = ? FOR UPDATE"
-      : "SELECT id, name, isEnabled FROM products WHERE name = ?";
+      ? "SELECT id, name, pricePerUnit, isEnabled FROM products WHERE name = ? FOR UPDATE"
+      : "SELECT id, name, pricePerUnit, isEnabled FROM products WHERE name = ?";
     const [pRows] = await dbOrConn.query(sql, [rawPname]) as any[];
     const row = Array.isArray(pRows) ? pRows[0] : null;
     const catalogId = row?.id ? String(row.id).trim() : "";
@@ -627,10 +694,14 @@ export async function resolveOrderProductsForCreate(
     if (!isEnabled) {
       throw ApiError.badRequest("محصول انتخاب‌شده در حال حاضر غیرفعال است و امکان ثبت در سفارش وجود ندارد.");
     }
+    const catalogPrice = parseCatalogUnitPrice(row.pricePerUnit);
+    const singleItemSnapshot: CompactOrderItem[] = [
+      { id: catalogId, q: validatedQuantity, p: catalogPrice }
+    ];
     return {
       productId: catalogId,
       productName: boundProductNameForSchema(rawPname),
-      itemsJson: null,
+      itemsJson: JSON.stringify(singleItemSnapshot),
       quantity: validatedQuantity
     };
   }
@@ -651,7 +722,7 @@ export async function resolveOrderProductsForApproveEdit(
   const hasPidEdit = edits.productId !== undefined;
   const hasPnameEdit = edits.productName !== undefined;
 
-  const editPname = hasPnameEdit && edits.productName !== null ? sanitizeString(edits.productName, { maxLength: 200, fieldName: "نام محصول" }) : "";
+  const editPname = hasPnameEdit && edits.productName !== null ? sanitizeString(edits.productName, { maxLength: 150, fieldName: "نام محصول" }) : "";
 
   // Rule 4: If itemsJson changed in approve-edit, validate it first and enforce strict rules
   if (hasItemsEdit) {
@@ -729,15 +800,30 @@ export async function resolveOrderProductsForApproveEdit(
           ...(validatedQuantity !== undefined ? { validatedQuantity } : {})
         };
       }
+      if (validatedQuantity !== undefined && !hasExistingItemsJson && existingPid) {
+        const catalogMap = await validateOrderProductsInCatalog(dbOrConn, [existingPid], {
+          lockForUpdate: options.lockForUpdate
+        });
+        const catalogPrice = catalogMap.get(existingPid)!.pricePerUnit;
+        return {
+          validatedQuantity,
+          updateItemsJson: JSON.stringify([{ id: existingPid, q: validatedQuantity, p: catalogPrice }])
+        };
+      }
       return validatedQuantity !== undefined ? { validatedQuantity } : {};
     }
     const fallbackPid = existingPrimary?.id || existingPid || "";
     let fallbackPname = existingPname;
-    if (fallbackPid && !fallbackPname) {
+    let fallbackCatalogPrice: number | undefined = undefined;
+    if (fallbackPid && (!fallbackPname || (!hasExistingItemsJson && validatedQuantity !== undefined))) {
       const catalogMap = await validateOrderProductsInCatalog(dbOrConn, [fallbackPid], {
         lockForUpdate: options.lockForUpdate
       });
-      fallbackPname = boundProductNameForSchema(catalogMap.get(fallbackPid)!.name);
+      const fallbackProd = catalogMap.get(fallbackPid)!;
+      if (!fallbackPname) {
+        fallbackPname = boundProductNameForSchema(fallbackProd.name);
+      }
+      fallbackCatalogPrice = fallbackProd.pricePerUnit;
     }
     if (!fallbackPid || !fallbackPname) {
       throw ApiError.badRequest("اطلاعات محصول سفارش قابل تعیین نیست.");
@@ -745,7 +831,10 @@ export async function resolveOrderProductsForApproveEdit(
     return {
       updateProductId: fallbackPid,
       updateProductName: boundProductNameForSchema(fallbackPname),
-      ...(validatedQuantity !== undefined ? { validatedQuantity } : {})
+      ...(validatedQuantity !== undefined ? { validatedQuantity } : {}),
+      ...(!hasExistingItemsJson && validatedQuantity !== undefined && fallbackCatalogPrice !== undefined
+        ? { updateItemsJson: JSON.stringify([{ id: fallbackPid, q: validatedQuantity, p: fallbackCatalogPrice }]) }
+        : {})
     };
   }
 
@@ -755,8 +844,8 @@ export async function resolveOrderProductsForApproveEdit(
   if (hasPidEdit && !resolvedPid) {
     if (resolvedPname) {
       const sql = options.lockForUpdate
-        ? "SELECT id, name, isEnabled FROM products WHERE name = ? FOR UPDATE"
-        : "SELECT id, name, isEnabled FROM products WHERE name = ?";
+        ? "SELECT id, name, pricePerUnit, isEnabled FROM products WHERE name = ? FOR UPDATE"
+        : "SELECT id, name, pricePerUnit, isEnabled FROM products WHERE name = ?";
       const [pRows] = await dbOrConn.query(sql, [resolvedPname]) as any[];
       const row = Array.isArray(pRows) ? pRows[0] : null;
       const catalogId = row?.id ? String(row.id).trim() : "";
@@ -786,8 +875,8 @@ export async function resolveOrderProductsForApproveEdit(
       resolvedPid = existingPid;
     } else if (resolvedPname) {
       const sql = options.lockForUpdate
-        ? "SELECT id, name, isEnabled FROM products WHERE name = ? FOR UPDATE"
-        : "SELECT id, name, isEnabled FROM products WHERE name = ?";
+        ? "SELECT id, name, pricePerUnit, isEnabled FROM products WHERE name = ? FOR UPDATE"
+        : "SELECT id, name, pricePerUnit, isEnabled FROM products WHERE name = ?";
       const [pRows] = await dbOrConn.query(sql, [resolvedPname]) as any[];
       const row = Array.isArray(pRows) ? pRows[0] : null;
       const isEnabled = row && (row.isEnabled === true || Number(row.isEnabled) === 1);
@@ -802,7 +891,7 @@ export async function resolveOrderProductsForApproveEdit(
     throw ApiError.badRequest("اطلاعات محصول در اصلاحیه نامعتبر است و قابل ثبت با مقدار NULL نمی‌باشد.");
   }
 
-  // Always verify the resolved product exists & isEnabled = 1 in catalog
+  // Always verify the resolved product exists, isEnabled = 1, and has valid pricePerUnit in catalog
   const resolvedCatalogMap = await validateOrderProductsInCatalog(dbOrConn, [resolvedPid], {
     lockForUpdate: options.lockForUpdate
   });
@@ -827,10 +916,20 @@ export async function resolveOrderProductsForApproveEdit(
   return {
     updateProductId: resolvedPid,
     updateProductName: resolvedPname,
-    ...(validatedQuantity !== undefined ? { validatedQuantity } : {})
+    ...(validatedQuantity !== undefined ? { validatedQuantity } : {}),
+    ...(!hasExistingItemsJson && Number.isSafeInteger(effectiveQuantity) && effectiveQuantity >= 1
+      ? {
+          updateItemsJson: JSON.stringify([
+            {
+              id: resolvedPid,
+              q: effectiveQuantity,
+              p: resolvedCatalogMap.get(resolvedPid)!.pricePerUnit
+            }
+          ])
+        }
+      : {})
   };
 }
-
 // Load environment variables
 dotenv.config();
 
@@ -945,6 +1044,22 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
 
   function getSystemSettings() {
     return globalSystemSettings;
+  }
+
+  const EDIT_SUSPENSION_WORKFLOW_BLOCK_MESSAGE = "این سفارش دارای اصلاحیهٔ در انتظار تأیید مدیر بازرگانی است و تا زمان تعیین تکلیف آن، پیشروی در جریان کار مجاز نیست.";
+
+  function isEditSuspensionStrict(): boolean {
+    return getSystemSettings().editSuspensionStrictness !== "NOTIFY_ONLY";
+  }
+
+  function hasPendingOrderEdit(order: any): boolean {
+    if (!order) return false;
+    const value = order.hasPendingEdit;
+    return value === 1 || value === true || value === "1";
+  }
+
+  function isOrderWorkflowSuspendedByPendingEdit(order: any): boolean {
+    return isEditSuspensionStrict() && hasPendingOrderEdit(order);
   }
 
   function saveSystemSettings(newSettings: Partial<typeof globalSystemSettings>) {
@@ -1252,27 +1367,30 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.post("/api/products", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.post("/api/products", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.body.id, "شناسه کالا");
-      const safeName = sanitizeString(req.body.name, { allowEmpty: false, maxLength: 200, fieldName: "نام محصول" });
+      const safeName = sanitizeString(req.body.name, { allowEmpty: false, maxLength: 150, fieldName: "نام محصول" });
       const safeCategory = sanitizeString(req.body.category, { allowEmpty: false, maxLength: 100, fieldName: "دسته‌بندی محصول" });
-      const safePrice = validateNumber(req.body.pricePerUnit, "قیمت واحد", { min: 0 });
+      const safePrice = roundToTwoDecimals(validateNumber(req.body.pricePerUnit, "قیمت واحد", { min: 0, max: MAX_CATALOG_UNIT_PRICE }));
+      if (safePrice <= 0) {
+        return sendApiError(res, 400, "قیمت واحد محصول باید بزرگ‌تر از صفر باشد.");
+      }
       const safeUnit = sanitizeString(req.body.unit, { allowEmpty: false, maxLength: 50, fieldName: "واحد سنجش" });
       const safeDescription = sanitizeString(req.body.description, { maxLength: 2000, fieldName: "توضیحات محصول" });
-      const safeDimensions = sanitizeString(req.body.dimensions, { maxLength: 100, fieldName: "ابعاد محصول" });
-      const safeCoverageInfo = sanitizeString(req.body.coverageInfo, { maxLength: 200, fieldName: "اطلاعات پوشش‌دهی" });
+      const safeDimensions = sanitizeString(req.body.dimensions, { maxLength: 50, fieldName: "ابعاد محصول" });
+      const safeCoverageInfo = sanitizeString(req.body.coverageInfo, { maxLength: 150, fieldName: "اطلاعات پوشش‌دهی" });
       const safePrimaryUnit = sanitizeString(req.body.primaryUnit, { maxLength: 50, fieldName: "واحد اصلی" });
       const safeSecondaryUnit = sanitizeString(req.body.secondaryUnit, { maxLength: 50, fieldName: "واحد فرعی" });
       const safeWeight = req.body.weight !== undefined && req.body.weight !== null && req.body.weight !== ""
-        ? validateNumber(req.body.weight, "وزن محصول", { min: 0 })
+        ? sanitizeString(req.body.weight, { maxLength: 50, fieldName: "وزن محصول" })
         : null;
       const safeConversionRatio = req.body.conversionRatio !== undefined && req.body.conversionRatio !== null && req.body.conversionRatio !== ""
-        ? validateNumber(req.body.conversionRatio, "ضریب تبدیل", { min: 0 })
+        ? roundToTwoDecimals(validateNumber(req.body.conversionRatio, "ضریب تبدیل", { min: 0, max: MAX_PRODUCT_CONVERSION_RATIO }))
         : null;
-      const safeDefaultQuantity = validateNumber(req.body.defaultQuantity, "تعداد پیش‌فرض", { min: 1, required: false, defaultValue: 330 });
-      const safeImageUrl = sanitizeString(req.body.imageUrl, { maxLength: 500, fieldName: "آدرس تصویر" });
+      const safeDefaultQuantity = validateNumber(req.body.defaultQuantity, "تعداد پیش‌فرض", { min: 1, max: MAX_ORDER_QUANTITY, required: false, defaultValue: 330 });
+      const safeImageUrl = sanitizeString(req.body.imageUrl, { maxLength: MAX_STORED_MEDIA_URL_LENGTH, fieldName: "آدرس تصویر" });
 
       await db.query(
         "INSERT INTO products (id, name, category, pricePerUnit, unit, description, weight, dimensions, coverageInfo, primaryUnit, secondaryUnit, conversionRatio, defaultQuantity, isEnabled, imageUrl) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
@@ -1300,11 +1418,14 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.patch("/api/products/:id/toggle", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.patch("/api/products/:id/toggle", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه کالا");
-      await db.query("UPDATE products SET isEnabled = NOT isEnabled WHERE id = ?", [safeId]);
+      const [toggleResult] = await db.query("UPDATE products SET isEnabled = NOT isEnabled WHERE id = ?", [safeId]) as any[];
+      if (Number((toggleResult as any)?.affectedRows ?? 0) === 0) {
+        return sendApiError(res, 404, "محصولی با این شناسه یافت نشد.");
+      }
       
       // Invalidate cache
       const redis = getRedisClient();
@@ -1318,29 +1439,39 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.put("/api/products/:id", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.put("/api/products/:id", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه کالا");
-      const safeName = sanitizeString(req.body.name, { allowEmpty: false, maxLength: 200, fieldName: "نام محصول" });
+      const safeName = sanitizeString(req.body.name, { allowEmpty: false, maxLength: 150, fieldName: "نام محصول" });
       const safeCategory = sanitizeString(req.body.category, { allowEmpty: false, maxLength: 100, fieldName: "دسته‌بندی محصول" });
-      const safePrice = validateNumber(req.body.pricePerUnit, "قیمت واحد", { min: 0 });
+      const safePrice = roundToTwoDecimals(validateNumber(req.body.pricePerUnit, "قیمت واحد", { min: 0, max: MAX_CATALOG_UNIT_PRICE }));
+      if (safePrice <= 0) {
+        return sendApiError(res, 400, "قیمت واحد محصول باید بزرگ‌تر از صفر باشد.");
+      }
       const safeUnit = sanitizeString(req.body.unit, { allowEmpty: false, maxLength: 50, fieldName: "واحد سنجش" });
       const safeDescription = sanitizeString(req.body.description, { maxLength: 2000, fieldName: "توضیحات محصول" });
-      const safeDimensions = sanitizeString(req.body.dimensions, { maxLength: 100, fieldName: "ابعاد محصول" });
-      const safeCoverageInfo = sanitizeString(req.body.coverageInfo, { maxLength: 200, fieldName: "اطلاعات پوشش‌دهی" });
+      const safeDimensions = sanitizeString(req.body.dimensions, { maxLength: 50, fieldName: "ابعاد محصول" });
+      const safeCoverageInfo = sanitizeString(req.body.coverageInfo, { maxLength: 150, fieldName: "اطلاعات پوشش‌دهی" });
       const safePrimaryUnit = sanitizeString(req.body.primaryUnit, { maxLength: 50, fieldName: "واحد اصلی" });
       const safeSecondaryUnit = sanitizeString(req.body.secondaryUnit, { maxLength: 50, fieldName: "واحد فرعی" });
       const safeWeight = req.body.weight !== undefined && req.body.weight !== null && req.body.weight !== ""
-        ? validateNumber(req.body.weight, "وزن محصول", { min: 0 })
+        ? sanitizeString(req.body.weight, { maxLength: 50, fieldName: "وزن محصول" })
         : null;
       const safeConversionRatio = req.body.conversionRatio !== undefined && req.body.conversionRatio !== null && req.body.conversionRatio !== ""
-        ? validateNumber(req.body.conversionRatio, "ضریب تبدیل", { min: 0 })
+        ? roundToTwoDecimals(validateNumber(req.body.conversionRatio, "ضریب تبدیل", { min: 0, max: MAX_PRODUCT_CONVERSION_RATIO }))
         : null;
-      const safeDefaultQuantity = validateNumber(req.body.defaultQuantity, "تعداد پیش‌فرض", { min: 1, required: false, defaultValue: 330 });
-      const safeImageUrl = sanitizeString(req.body.imageUrl, { maxLength: 500, fieldName: "آدرس تصویر" });
-      const isEnabled = req.body.isEnabled ? 1 : 0;
+      const safeDefaultQuantity = validateNumber(req.body.defaultQuantity, "تعداد پیش‌فرض", { min: 1, max: MAX_ORDER_QUANTITY, required: false, defaultValue: 330 });
+      const safeImageUrl = sanitizeString(req.body.imageUrl, { maxLength: MAX_STORED_MEDIA_URL_LENGTH, fieldName: "آدرس تصویر" });
+      if (req.body.isEnabled !== undefined && typeof req.body.isEnabled !== "boolean") {
+        return sendApiError(res, 400, "مقدار «وضعیت فعال بودن محصول» باید true یا false باشد.");
+      }
+      const isEnabled = req.body.isEnabled === true ? 1 : 0;
       
+      const [existingProductRows] = await db.query("SELECT id, name, pricePerUnit, isEnabled FROM products WHERE id = ?", [safeId]) as any[];
+      if (!existingProductRows || existingProductRows.length === 0) {
+        return sendApiError(res, 404, "محصولی با این شناسه یافت نشد.");
+      }
       await db.query(`
         UPDATE products SET 
           name = ?, category = ?, pricePerUnit = ?, unit = ?, description = ?, 
@@ -1367,11 +1498,14 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.delete("/api/products/:id", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.delete("/api/products/:id", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
-      const { id } = req.params;
-      await db.query("DELETE FROM products WHERE id = ?", [id]);
+      const safeId = validateId(req.params.id, "شناسه کالا");
+      const [deleteProductResult] = await db.query("DELETE FROM products WHERE id = ?", [safeId]) as any[];
+      if (Number((deleteProductResult as any)?.affectedRows ?? 0) === 0) {
+        return sendApiError(res, 404, "محصولی با این شناسه یافت نشد.");
+      }
       
       // Invalidate cache
       const redis = getRedisClient();
@@ -1381,7 +1515,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       await recordActivity(
         req,
         "حذف محصول",
-        `حذف کامل محصول با شناسه ${id} از کاتالوگ محصولات کارخانه`,
+        `حذف کامل محصول با شناسه ${safeId} از کاتالوگ محصولات کارخانه`,
         "PRODUCTS"
       );
       
@@ -1431,23 +1565,27 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.post("/api/agents", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.post("/api/agents", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.body.id, "شناسه نمایندگی");
-      const safeFullName = sanitizeString(req.body.fullName, { allowEmpty: false, maxLength: 200, fieldName: "نام و نام خانوادگی نماینده" });
+      const safeFullName = sanitizeString(req.body.fullName, { allowEmpty: false, maxLength: 150, fieldName: "نام و نام خانوادگی نماینده" });
       const safeAgentCode = sanitizeString(req.body.agentCode, { allowEmpty: false, maxLength: 50, fieldName: "کد نمایندگی" });
       const safePhone = validatePhoneNumber(req.body.phoneNumber, "شماره تماس نماینده");
-      const safeAlias = sanitizeString(req.body.alias, { maxLength: 200, fieldName: "نام مستعار" });
+      const safeAlias = sanitizeString(req.body.alias, { maxLength: 150, fieldName: "نام مستعار" });
+      const effectiveAlias = safeAlias || safeFullName;
       const safeAddress = sanitizeString(req.body.address, { maxLength: 1000, fieldName: "آدرس" });
       const safeArea = sanitizeString(req.body.area, { maxLength: 100, fieldName: "منطقه" });
-      const safeCompanyName = sanitizeString(req.body.companyName, { maxLength: 200, fieldName: "نام شرکت" });
+      const safeCompanyName = sanitizeString(req.body.companyName, { maxLength: 150, fieldName: "نام شرکت" });
       const safeRegistrationNumber = sanitizeString(req.body.registrationNumber, { maxLength: 50, fieldName: "شماره ثبت" });
       const safeEconomicCode = sanitizeString(req.body.economicCode, { maxLength: 50, fieldName: "کد اقتصادی" });
       const safeNationalId = sanitizeString(req.body.nationalId, { maxLength: 50, fieldName: "شناسه ملی" });
       const safeNationalCode = sanitizeString(req.body.nationalCode, { maxLength: 50, fieldName: "کد ملی" });
       const safePersonType = req.body.personType === 'LEGAL' ? 'LEGAL' : 'REAL';
-      const safeIsExportAgent = req.body.isExportAgent ? 1 : 0;
+      if (req.body.isExportAgent !== undefined && typeof req.body.isExportAgent !== "boolean") {
+        return sendApiError(res, 400, "مقدار «نمایندگی صادراتی» باید true یا false باشد.");
+      }
+      const safeIsExportAgent = req.body.isExportAgent === true ? 1 : 0;
       
       const territories = req.body.territories;
       const territoriesStr = territories ? (typeof territories === 'string' ? sanitizeString(territories, { maxLength: 2000 }) : JSON.stringify(territories)) : null;
@@ -1455,7 +1593,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       await db.query(
         "INSERT INTO agents (id, fullName, alias, agentCode, phoneNumber, address, area, territories, isExportAgent, isEnabled, personType, companyName, registrationNumber, economicCode, nationalId, nationalCode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
         [
-          safeId, safeFullName, safeAlias || null, safeAgentCode, safePhone, safeAddress || null, safeArea || null, territoriesStr, safeIsExportAgent,
+          safeId, safeFullName, effectiveAlias, safeAgentCode, safePhone, safeAddress || null, safeArea || null, territoriesStr, safeIsExportAgent,
           safePersonType, safeCompanyName || null, safeRegistrationNumber || null, safeEconomicCode || null, safeNationalId || null, safeNationalCode || null
         ]
       );
@@ -1477,7 +1615,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
           ) as any[];
 
           if (!existingUsers || existingUsers.length === 0) {
-            const userId = `usr-${Date.now()}`;
+            const userId = generateUniqueId("usr");
             const tempPassword = generateTemporaryPassword();
             const hashedPassword = await hashPassword(tempPassword);
             await db.query(`
@@ -1515,11 +1653,14 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.patch("/api/agents/:id/toggle", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.patch("/api/agents/:id/toggle", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه نمایندگی");
-      await db.query("UPDATE agents SET isEnabled = NOT isEnabled WHERE id = ?", [safeId]);
+      const [toggleResult] = await db.query("UPDATE agents SET isEnabled = NOT isEnabled WHERE id = ?", [safeId]) as any[];
+      if (Number((toggleResult as any)?.affectedRows ?? 0) === 0) {
+        return sendApiError(res, 404, "نمایندگی‌ای با این شناسه یافت نشد.");
+      }
       
       const redis = getRedisClient();
       await invalidateScopedRedisCache(redis, CACHE_KEY_AGENTS);
@@ -1533,27 +1674,43 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.put("/api/agents/:id", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.put("/api/agents/:id", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه نمایندگی");
-      const safeFullName = sanitizeString(req.body.fullName, { allowEmpty: false, maxLength: 200, fieldName: "نام و نام خانوادگی نماینده" });
+      const safeFullName = sanitizeString(req.body.fullName, { allowEmpty: false, maxLength: 150, fieldName: "نام و نام خانوادگی نماینده" });
       const safeAgentCode = sanitizeString(req.body.agentCode, { allowEmpty: false, maxLength: 50, fieldName: "کد نمایندگی" });
       const safePhone = validatePhoneNumber(req.body.phoneNumber, "شماره تماس نماینده");
-      const safeAlias = sanitizeString(req.body.alias, { maxLength: 200, fieldName: "نام مستعار" });
+      const safeAlias = sanitizeString(req.body.alias, { maxLength: 150, fieldName: "نام مستعار" });
       const safeAddress = sanitizeString(req.body.address, { maxLength: 1000, fieldName: "آدرس" });
       const safeArea = sanitizeString(req.body.area, { maxLength: 100, fieldName: "منطقه" });
-      const safeCompanyName = sanitizeString(req.body.companyName, { maxLength: 200, fieldName: "نام شرکت" });
+      const safeCompanyName = sanitizeString(req.body.companyName, { maxLength: 150, fieldName: "نام شرکت" });
       const safeRegistrationNumber = sanitizeString(req.body.registrationNumber, { maxLength: 50, fieldName: "شماره ثبت" });
       const safeEconomicCode = sanitizeString(req.body.economicCode, { maxLength: 50, fieldName: "کد اقتصادی" });
       const safeNationalId = sanitizeString(req.body.nationalId, { maxLength: 50, fieldName: "شناسه ملی" });
       const safeNationalCode = sanitizeString(req.body.nationalCode, { maxLength: 50, fieldName: "کد ملی" });
       const safePersonType = req.body.personType === 'LEGAL' ? 'LEGAL' : 'REAL';
-      const safeIsExportAgent = req.body.isExportAgent ? 1 : 0;
-      const isEnabled = req.body.isEnabled ? 1 : 0;
+      if (req.body.isExportAgent !== undefined && typeof req.body.isExportAgent !== "boolean") {
+        return sendApiError(res, 400, "مقدار «نمایندگی صادراتی» باید true یا false باشد.");
+      }
+      const safeIsExportAgent = req.body.isExportAgent === true ? 1 : 0;
+      if (req.body.isEnabled !== undefined && typeof req.body.isEnabled !== "boolean") {
+        return sendApiError(res, 400, "مقدار «وضعیت فعال بودن نمایندگی» باید true یا false باشد.");
+      }
+      const isEnabled = req.body.isEnabled === true ? 1 : 0;
       
       const territories = req.body.territories;
       const territoriesStr = territories ? (typeof territories === 'string' ? sanitizeString(territories, { maxLength: 2000 }) : JSON.stringify(territories)) : null;
+
+      // Look up the previous agentCode before updating, so the linked app_user is matched
+      // by its OLD code even when the agent code itself is being changed.
+      const [existingAgentRows] = await db.query("SELECT agentCode, alias FROM agents WHERE id = ?", [safeId]) as any[];
+      const previousAgentCode = existingAgentRows && existingAgentRows[0] ? existingAgentRows[0].agentCode : null;
+      const previousAlias = existingAgentRows && existingAgentRows[0] ? existingAgentRows[0].alias : null;
+      if (!existingAgentRows || existingAgentRows.length === 0) {
+        return sendApiError(res, 404, "نمایندگی‌ای با این شناسه یافت نشد.");
+      }
+      const effectiveAlias = safeAlias || previousAlias || safeFullName;
 
       await db.query(`
         UPDATE agents SET 
@@ -1562,7 +1719,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
           personType = ?, companyName = ?, registrationNumber = ?, economicCode = ?, nationalId = ?, nationalCode = ?
         WHERE id = ?
       `, [
-        safeFullName, safeAlias || null, safeAgentCode, safePhone, safeAddress || null, safeArea || null, territoriesStr, safeIsExportAgent, isEnabled,
+        safeFullName, effectiveAlias, safeAgentCode, safePhone, safeAddress || null, safeArea || null, territoriesStr, safeIsExportAgent, isEnabled,
         safePersonType, safeCompanyName || null, safeRegistrationNumber || null, safeEconomicCode || null, safeNationalId || null, safeNationalCode || null,
         safeId
       ]);
@@ -1571,7 +1728,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         await db.query(`
           UPDATE app_users SET fullName = ?, phoneNumber = ?, agentCode = ?, isEnabled = ?
           WHERE agentCode = ?
-        `, [safeFullName || safeAlias, safePhone, safeAgentCode, isEnabled, safeAgentCode]);
+        `, [safeFullName || safeAlias, safePhone, safeAgentCode, isEnabled, previousAgentCode || safeAgentCode]);
       } catch (uErr) {
         console.warn("Could not sync user for updated agent:", uErr);
       }
@@ -1594,7 +1751,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.delete("/api/agents/:id", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.delete("/api/agents/:id", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const id = validateId(req.params.id, "شناسه نمایندگی");
       const db = getDbPool();
@@ -1608,7 +1765,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         console.warn("Could not delete user for agent:", uErr);
       }
 
-      await db.query("DELETE FROM agents WHERE id = ?", [id]);
+      const [deleteAgentResult] = await db.query("DELETE FROM agents WHERE id = ?", [id]) as any[];
+      if (Number((deleteAgentResult as any)?.affectedRows ?? 0) === 0) {
+        return sendApiError(res, 404, "نمایندگی‌ای با این شناسه یافت نشد.");
+      }
       
       const redis = getRedisClient();
       await invalidateScopedRedisCache(redis, CACHE_KEY_AGENTS);
@@ -1661,11 +1821,11 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.post("/api/shipping-companies", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.post("/api/shipping-companies", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.body.id, "شناسه باربری");
-      const safeName = sanitizeString(req.body.name, { allowEmpty: false, maxLength: 200, fieldName: "نام شرکت باربری" });
+      const safeName = sanitizeString(req.body.name, { allowEmpty: false, maxLength: 150, fieldName: "نام شرکت باربری" });
       const safeCode = sanitizeString(req.body.code, { allowEmpty: false, maxLength: 50, fieldName: "کد باربری" });
       const safePhone = validatePhoneNumber(req.body.phoneNumber, "شماره تماس باربری");
       const safeManager = sanitizeString(req.body.managerName, { maxLength: 100, fieldName: "نام مدیر باربری" });
@@ -1701,7 +1861,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
           ) as any[];
 
           if (!existingUsers || existingUsers.length === 0) {
-            const userId = `usr-${Date.now()}`;
+            const userId = generateUniqueId("usr");
             await db.query(`
               INSERT INTO app_users (id, username, fullName, phoneNumber, role, agentCode, shippingCompanyId, isEnabled, password, mustChangePassword)
               VALUES (?, ?, ?, ?, 'SHIPPING_COMPANY', NULL, ?, 1, ?, ?)
@@ -1730,20 +1890,27 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.put("/api/shipping-companies/:id", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.put("/api/shipping-companies/:id", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه باربری");
-      const safeName = sanitizeString(req.body.name, { allowEmpty: false, maxLength: 200, fieldName: "نام شرکت باربری" });
+      const safeName = sanitizeString(req.body.name, { allowEmpty: false, maxLength: 150, fieldName: "نام شرکت باربری" });
       const safeCode = sanitizeString(req.body.code, { allowEmpty: false, maxLength: 50, fieldName: "کد باربری" });
       const safePhone = validatePhoneNumber(req.body.phoneNumber, "شماره تماس باربری");
       const safeManager = sanitizeString(req.body.managerName, { maxLength: 100, fieldName: "نام مدیر باربری" });
       const safeAddress = sanitizeString(req.body.address, { maxLength: 1000, fieldName: "آدرس" });
       const safeNatId = sanitizeString(req.body.nationalId, { maxLength: 50, fieldName: "شناسه ملی" });
       const safeEconCode = sanitizeString(req.body.economicCode, { maxLength: 50, fieldName: "کد اقتصادی" });
-      const isEnabled = req.body.isEnabled ? 1 : 0;
+      if (req.body.isEnabled !== undefined && typeof req.body.isEnabled !== "boolean") {
+        return sendApiError(res, 400, "مقدار «وضعیت فعال بودن شرکت باربری» باید true یا false باشد.");
+      }
+      const isEnabled = req.body.isEnabled === true ? 1 : 0;
       const password = req.body.password;
 
+      const [existingCompanyRows] = await db.query("SELECT id FROM shipping_companies WHERE id = ?", [safeId]) as any[];
+      if (!existingCompanyRows || existingCompanyRows.length === 0) {
+        return sendApiError(res, 404, "شرکت باربری‌ای با این شناسه یافت نشد.");
+      }
       await db.query(`
         UPDATE shipping_companies
         SET name = ?, code = ?, phoneNumber = ?, managerName = ?, address = ?, isEnabled = ?, nationalId = ?, economicCode = ?
@@ -1779,11 +1946,14 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.patch("/api/shipping-companies/:id/toggle", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.patch("/api/shipping-companies/:id/toggle", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه باربری");
-      await db.query("UPDATE shipping_companies SET isEnabled = NOT isEnabled WHERE id = ?", [safeId]);
+      const [toggleResult] = await db.query("UPDATE shipping_companies SET isEnabled = NOT isEnabled WHERE id = ?", [safeId]) as any[];
+      if (Number((toggleResult as any)?.affectedRows ?? 0) === 0) {
+        return sendApiError(res, 404, "شرکت باربری‌ای با این شناسه یافت نشد.");
+      }
       
       const redis = getRedisClient();
       await invalidateScopedRedisCache(redis, CACHE_KEY_SHIPPING_COMPANIES);
@@ -1796,7 +1966,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.delete("/api/shipping-companies/:id", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.delete("/api/shipping-companies/:id", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه باربری");
@@ -1807,7 +1977,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         console.warn("Could not delete user for shipping company:", uErr);
       }
 
-      await db.query("DELETE FROM shipping_companies WHERE id = ?", [safeId]);
+      const [deleteCompanyResult] = await db.query("DELETE FROM shipping_companies WHERE id = ?", [safeId]) as any[];
+      if (Number((deleteCompanyResult as any)?.affectedRows ?? 0) === 0) {
+        return sendApiError(res, 404, "شرکت باربری‌ای با این شناسه یافت نشد.");
+      }
       
       const redis = getRedisClient();
       await invalidateScopedRedisCache(redis, CACHE_KEY_SHIPPING_COMPANIES);
@@ -1853,17 +2026,17 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.post("/api/permanent-drivers", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN", "FACTORY_TRANSPORT", "SHIPPING_COMPANY"), async (req, res) => {
+  app.post("/api/permanent-drivers", authenticate, authorize("SALES_MANAGER", "FACTORY_TRANSPORT", "SHIPPING_COMPANY"), async (req, res) => {
     try {
       const db = getDbPool();
       const callerRole = normalizeRole(req.user!.role);
-      const safeId = req.body.id ? validateId(req.body.id, "شناسه راننده") : `drv-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+      const safeId = req.body.id ? validateId(req.body.id, "شناسه راننده") : generateUniqueId("drv");
       const safeName = sanitizeString(req.body.driverName, { allowEmpty: false, maxLength: 100, fieldName: "نام راننده" });
       const safePhone = validatePhoneNumber(req.body.driverPhone, "شماره تماس راننده");
       const safePlate = sanitizeString(req.body.licensePlate, { allowEmpty: false, maxLength: 50, fieldName: "شماره پلاک خودرو" });
       const safeVehicle = sanitizeString(req.body.vehicleType, { maxLength: 100, defaultValue: 'تریلی ۱۸ چرخ لبه‌دار' });
       const rawAgency = sanitizeString(req.body.shippingAgency, { maxLength: 100, fieldName: "آژانس حمل بار" });
-      const safeNationalCode = sanitizeString(req.body.nationalCode, { maxLength: 50, fieldName: "کد ملی" });
+      const safeNationalCode = sanitizeString(req.body.nationalCode, { maxLength: 20, fieldName: "کد ملی" });
       const safeSmartCard = sanitizeString(req.body.smartCardNumber, { maxLength: 50, fieldName: "کارت هوشمند راننده" });
       const reqScId = req.body.shippingCompanyId ? validateId(req.body.shippingCompanyId, "شناسه شرکت باربری") : null;
 
@@ -1897,7 +2070,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.post("/api/permanent-drivers/bulk", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN", "FACTORY_TRANSPORT", "SHIPPING_COMPANY"), async (req, res) => {
+  app.post("/api/permanent-drivers/bulk", authenticate, authorize("SALES_MANAGER", "FACTORY_TRANSPORT", "SHIPPING_COMPANY"), async (req, res) => {
     try {
       const db = getDbPool();
       const callerRole = normalizeRole(req.user!.role);
@@ -1936,7 +2109,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
           const dNatCode = sanitizeString(d.nationalCode, { maxLength: 50 });
           const dSmart = sanitizeString(d.smartCardNumber, { maxLength: 50 });
           
-          const driverId = d.id ? validateId(d.id, "شناسه راننده") : `drv-${Date.now()}-${i}-${Math.random().toString(36).substring(2, 5)}`;
+          const driverId = d.id ? validateId(d.id, "شناسه راننده") : generateUniqueId("drv");
           await connection.query(
             "INSERT INTO permanent_drivers (id, driverName, driverPhone, licensePlate, vehicleType, shippingAgency, shippingCompanyId, nationalCode, smartCardNumber, isEnabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
             [driverId, dName, dPhone, dPlate, dVehicle || 'تریلی ۱۸ چرخ لبه‌دار', dAgency, dScId, dNatCode || null, dSmart || null]
@@ -1963,7 +2136,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.put("/api/permanent-drivers/:id", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN", "FACTORY_TRANSPORT", "SHIPPING_COMPANY"), async (req, res) => {
+  app.put("/api/permanent-drivers/:id", authenticate, authorize("SALES_MANAGER", "FACTORY_TRANSPORT", "SHIPPING_COMPANY"), async (req, res) => {
     try {
       const db = getDbPool();
       const callerRole = normalizeRole(req.user!.role);
@@ -1983,9 +2156,12 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       const safePlate = sanitizeString(req.body.licensePlate, { allowEmpty: false, maxLength: 50, fieldName: "شماره پلاک خودرو" });
       const safeVehicle = sanitizeString(req.body.vehicleType, { maxLength: 100, defaultValue: 'تریلی ۱۸ چرخ لبه‌دار' });
       const rawAgency = sanitizeString(req.body.shippingAgency, { maxLength: 100, fieldName: "آژانس حمل بار" });
-      const safeNationalCode = sanitizeString(req.body.nationalCode, { maxLength: 50, fieldName: "کد ملی" });
+      const safeNationalCode = sanitizeString(req.body.nationalCode, { maxLength: 20, fieldName: "کد ملی" });
       const safeSmartCard = sanitizeString(req.body.smartCardNumber, { maxLength: 50, fieldName: "کارت هوشمند راننده" });
-      const isEnabled = req.body.isEnabled ? 1 : 0;
+      if (req.body.isEnabled !== undefined && typeof req.body.isEnabled !== "boolean") {
+        return sendApiError(res, 400, "مقدار «وضعیت فعال بودن راننده» باید true یا false باشد.");
+      }
+      const isEnabled = req.body.isEnabled === true ? 1 : 0;
 
       const effectiveScId = callerRole === "SHIPPING_COMPANY"
         ? req.user!.shippingCompanyId!
@@ -2014,7 +2190,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.patch("/api/permanent-drivers/:id/toggle", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN", "FACTORY_TRANSPORT", "SHIPPING_COMPANY"), async (req, res) => {
+  app.patch("/api/permanent-drivers/:id/toggle", authenticate, authorize("SALES_MANAGER", "FACTORY_TRANSPORT", "SHIPPING_COMPANY"), async (req, res) => {
     try {
       const db = getDbPool();
       const callerRole = normalizeRole(req.user!.role);
@@ -2042,7 +2218,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.delete("/api/permanent-drivers/:id", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN", "FACTORY_TRANSPORT", "SHIPPING_COMPANY"), async (req, res) => {
+  app.delete("/api/permanent-drivers/:id", authenticate, authorize("SALES_MANAGER", "FACTORY_TRANSPORT", "SHIPPING_COMPANY"), async (req, res) => {
     try {
       const db = getDbPool();
       const callerRole = normalizeRole(req.user!.role);
@@ -2148,7 +2324,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.post("/api/orders", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN", "REPRESENTATIVE"), async (req, res) => {
+  app.post("/api/orders", authenticate, authorize("SALES_MANAGER", "REPRESENTATIVE"), async (req, res) => {
     try {
       const db = getDbPool();
       if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
@@ -2163,7 +2339,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       const safeBuyerName = sanitizeString(rawBuyerName, { allowEmpty: false, maxLength: 200, fieldName: "مشخصات خریدار" });
       const safeCustomerName = sanitizeString(
         typeof req.body.customerName === "string" ? req.body.customerName : rawBuyerName,
-        { allowEmpty: false, maxLength: 200, fieldName: "نام مشتری" }
+        { allowEmpty: false, maxLength: 150, fieldName: "نام مشتری" }
       );
       const safePhone = validatePhoneNumber(req.body.phoneNumber, "شماره تماس خریدار");
       const safeCity = sanitizeString(req.body.destinationCity, { maxLength: 100, defaultValue: "نامشخص" });
@@ -2180,7 +2356,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       const safeNotes = sanitizeString(req.body.notes, { maxLength: 2000 });
       const safeAgentCodeInput = sanitizeString(req.body.agentCode, { maxLength: 50 });
       const safePaymentTrackingCode = sanitizeString(req.body.paymentTrackingCode, { maxLength: 100 });
-      const safePaymentReceiptUrl = sanitizeString(req.body.paymentReceiptUrl, { maxLength: 500 });
+      const safePaymentReceiptUrl = sanitizeString(req.body.paymentReceiptUrl, { maxLength: MAX_STORED_MEDIA_URL_LENGTH });
       const safePaymentReceiptName = sanitizeString(req.body.paymentReceiptName, { maxLength: 200 });
       const safeDestinationCountry = sanitizeString(req.body.destinationCountry, { maxLength: 100 });
       const safeDeliveryLocationUrl = sanitizeString(req.body.deliveryLocationUrl, { maxLength: 500 });
@@ -2189,7 +2365,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       }
       const isExportOrder = req.body.isExportOrder === true ? 1 : 0;
 
-      const id = `ord-${Date.now()}`;
+      const id = generateUniqueId("ord");
       
       // Generate meaningful order number based on Jalali Date & Time (e.g. TCL-14030507-142508)
       let orderNumber = '';
@@ -2230,6 +2406,15 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         effectiveAgentCode = safeAgentCodeInput || 'AG-0000';
       }
 
+      // Non-representative callers may assign an agent; validate it exists in the agents table.
+      // AG-0000 is the legacy unassigned sentinel used by the UI and existing data, so it stays allowed.
+      if (callerRole !== 'REPRESENTATIVE' && effectiveAgentCode !== 'AG-0000') {
+        const [agentCheckRows] = await db.query("SELECT agentCode FROM agents WHERE agentCode = ?", [effectiveAgentCode]) as any[];
+        if (!Array.isArray(agentCheckRows) || agentCheckRows.length === 0) {
+          return sendApiError(res, 400, "کد نمایندگی انتخاب‌شده معتبر نیست.");
+        }
+      }
+
       const connection = await db.getConnection();
       try {
         await connection.beginTransaction();
@@ -2263,6 +2448,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         `, [id, status, createdAt, safeDeliveryLocationUrl ? "ثبت سفارش به همراه لینک لوکیشن نقشه تخلیه بار" : "ثبت سفارش از طریق اپلیکیشن نمایندگی"]);
 
         await connection.commit();
+        clearAllRouteCaches();
         res.status(201).json({ success: true, id, orderNumber });
       } catch (txErr) {
         await connection.rollback();
@@ -2277,7 +2463,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.patch("/api/orders/:id/location", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN", "REPRESENTATIVE"), async (req, res) => {
+  app.patch("/api/orders/:id/location", authenticate, authorize("SALES_MANAGER", "REPRESENTATIVE"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
@@ -2288,11 +2474,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
         const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
@@ -2300,7 +2485,6 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         });
         if (!stageCheck.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, stageCheck.status, stageCheck.message);
         }
 
@@ -2326,40 +2510,51 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.patch("/api/orders/:id/cancel", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN", "REPRESENTATIVE"), async (req, res) => {
+  app.patch("/api/orders/:id/cancel", authenticate, authorize("SALES_MANAGER", "REPRESENTATIVE"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
+      if (req.body?.reason !== undefined && req.body?.reason !== null && typeof req.body.reason !== "string") {
+        return sendApiError(res, 400, "دلیل لغو باید یک رشته متنی معتبر باشد.");
+      }
+      const safeReason = typeof req.body?.reason === "string"
+        ? sanitizeString(req.body.reason, { maxLength: 500, fieldName: "دلیل لغو" })
+        : "";
+      const callerRole = req.user ? normalizeRole(req.user.role) : "";
+      const actorLabel = callerRole === "SALES_MANAGER" ? "مدیر فروش" : "نماینده";
       const updatedAt = new Date().toISOString();
       const status = "REJECTED";
-      const reason = "لغو فاکتور توسط نماینده";
+      const reason = safeReason
+        ? `لغو فاکتور توسط ${actorLabel}: ${safeReason}`
+        : `لغو فاکتور توسط ${actorLabel}`;
+      const historyComment = safeReason
+        ? `درخواست لغو و ابطال سفارش توسط ${actorLabel}: ${safeReason}`
+        : `درخواست لغو و ابطال سفارش توسط ${actorLabel}`;
 
       const connection = await db.getConnection();
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
         const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
-          default: ["PENDING_APPROVAL", "APPROVED_BY_SALES"],
+          default: ["PENDING_APPROVAL"],
           management: ["PENDING_APPROVAL", "APPROVED_BY_SALES", "SENT_TO_FACTORY", "VEHICLE_ASSIGNED"]
         });
         if (!stageCheck.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, stageCheck.status, stageCheck.message);
         }
 
-        await connection.query("UPDATE orders SET status = ?, rejectionReason = ? WHERE id = ?", [status, reason, safeId]);
+        await connection.query("UPDATE orders SET status = ?, rejectionReason = ?, hasPendingEdit = 0, pendingEditData = NULL WHERE id = ?", [status, reason, safeId]);
         await connection.query(`
           INSERT INTO order_history (orderId, status, updatedAt, comment)
           VALUES (?, ?, ?, ?)
-        `, [safeId, status, updatedAt, "درخواست لغو و ابطال سفارش توسط نماینده"]);
+        `, [safeId, status, updatedAt, historyComment]);
 
         await connection.commit();
         clearAllRouteCaches();
@@ -2376,7 +2571,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.patch("/api/orders/:id/payment-tracking", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN", "REPRESENTATIVE"), async (req, res) => {
+  app.patch("/api/orders/:id/payment-tracking", authenticate, authorize("SALES_MANAGER", "REPRESENTATIVE"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
@@ -2387,11 +2582,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
         const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
@@ -2399,7 +2593,6 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         });
         if (!stageCheck.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, stageCheck.status, stageCheck.message);
         }
 
@@ -2424,11 +2617,11 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.patch("/api/orders/:id/payment-receipt", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN", "REPRESENTATIVE"), async (req, res) => {
+  app.patch("/api/orders/:id/payment-receipt", authenticate, authorize("SALES_MANAGER", "REPRESENTATIVE"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
-      const safeReceiptUrl = sanitizeString(req.body.paymentReceiptUrl, { maxLength: 500, fieldName: "آدرس فیش واریزی" });
+      const safeReceiptUrl = sanitizeString(req.body.paymentReceiptUrl, { maxLength: MAX_STORED_MEDIA_URL_LENGTH, fieldName: "آدرس فیش واریزی" });
       const safeReceiptName = sanitizeString(req.body.paymentReceiptName, { maxLength: 200, fieldName: "نام فایل فیش واریزی" });
       const safeTrackingCode = req.body.paymentTrackingCode !== undefined
         ? sanitizeString(req.body.paymentTrackingCode, { maxLength: 100 })
@@ -2439,11 +2632,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
         const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
@@ -2451,7 +2643,6 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         });
         if (!stageCheck.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, stageCheck.status, stageCheck.message);
         }
 
@@ -2481,7 +2672,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
   });
 
   // Representative edits order at any stage (requires Sales Manager re-approval)
-  app.patch("/api/orders/:id/edit", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN", "REPRESENTATIVE"), async (req, res) => {
+  app.patch("/api/orders/:id/edit", authenticate, authorize("SALES_MANAGER", "REPRESENTATIVE"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
@@ -2497,7 +2688,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       }
       
       const cleanEditData: Record<string, any> = {};
-      if (rawEditData.customerName !== undefined) cleanEditData.customerName = sanitizeString(rawEditData.customerName, { maxLength: 200 });
+      if (rawEditData.customerName !== undefined) cleanEditData.customerName = sanitizeString(rawEditData.customerName, { maxLength: 150 });
       if (rawEditData.phoneNumber !== undefined) cleanEditData.phoneNumber = validatePhoneNumber(rawEditData.phoneNumber);
       if (rawEditData.destinationCity !== undefined) cleanEditData.destinationCity = sanitizeString(rawEditData.destinationCity, { maxLength: 100 });
       if (rawEditData.exactAddress !== undefined) cleanEditData.exactAddress = sanitizeString(rawEditData.exactAddress, { maxLength: 1000 });
@@ -2508,7 +2699,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
           : rawEditData.productId;
       }
       if (rawEditData.productName !== undefined) {
-        cleanEditData.productName = rawEditData.productName === null ? null : sanitizeString(rawEditData.productName, { maxLength: 200 });
+        cleanEditData.productName = rawEditData.productName === null ? null : sanitizeString(rawEditData.productName, { maxLength: 150 });
       }
       if (rawEditData.notes !== undefined) cleanEditData.notes = sanitizeString(rawEditData.notes, { maxLength: 2000 });
       if (rawEditData.buyerName !== undefined) cleanEditData.buyerName = sanitizeString(rawEditData.buyerName, { maxLength: 200 });
@@ -2519,7 +2710,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       }
       if (rawEditData.vehicleType !== undefined) cleanEditData.vehicleType = sanitizeString(rawEditData.vehicleType, { maxLength: 100 });
       if (rawEditData.paymentTrackingCode !== undefined) cleanEditData.paymentTrackingCode = sanitizeString(rawEditData.paymentTrackingCode, { maxLength: 100 });
-      if (rawEditData.paymentReceiptUrl !== undefined) cleanEditData.paymentReceiptUrl = sanitizeString(rawEditData.paymentReceiptUrl, { maxLength: 500 });
+      if (rawEditData.paymentReceiptUrl !== undefined) cleanEditData.paymentReceiptUrl = sanitizeString(rawEditData.paymentReceiptUrl, { maxLength: MAX_STORED_MEDIA_URL_LENGTH });
       if (rawEditData.paymentReceiptName !== undefined) cleanEditData.paymentReceiptName = sanitizeString(rawEditData.paymentReceiptName, { maxLength: 200 });
       if (rawEditData.destinationCountry !== undefined) cleanEditData.destinationCountry = sanitizeString(rawEditData.destinationCountry, { maxLength: 100 });
       if (rawEditData.isExportOrder !== undefined) cleanEditData.isExportOrder = rawEditData.isExportOrder;
@@ -2530,20 +2721,24 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT * FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const callerRole = req.user ? normalizeRole(req.user.role) : "";
+        const [ordRows] = await connection.query("SELECT * FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const existingOrder = Array.isArray(ordRows) ? ordRows[0] : undefined;
+        const check = checkOrderOwnership(existingOrder, req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
           return sendApiError(res, check.status, check.message);
         }
 
-        const existingOrder = ordRows[0];
-        const currentStatus = existingOrder?.status || 'PENDING_APPROVAL';
-
-        if (currentStatus === 'LOADED_AND_DISPATCHED' || currentStatus === 'REJECTED') {
+        const stageCheck = checkOrderStageForMutation(existingOrder?.status, req.user, {
+          default: ["PENDING_APPROVAL", "APPROVED_BY_SALES"]
+        });
+        if (!stageCheck.allowed) {
           await connection.rollback();
-          return sendApiError(res, 400, 'امکان ویرایش سفارش پس از صدور ترخیص یا لغو سفارش وجود ندارد.');
+          return sendApiError(res, stageCheck.status, stageCheck.message);
         }
+
+        const currentStatus = String(existingOrder?.status || "").trim().toUpperCase();
 
         if (hasEditItems) {
           const validatedEdit = await validateOrderItemsAndQuantity(
@@ -2600,20 +2795,100 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
           }
         }
 
-        const pendingEditData = JSON.stringify({
-          ...cleanEditData,
-          editedAt: updatedAt
-        });
+        if (currentStatus === "PENDING_APPROVAL" || callerRole === "SALES_MANAGER") {
+          const resolvedDirectProducts = await resolveOrderProductsForApproveEdit(connection, existingOrder, cleanEditData, {
+            lockForUpdate: true
+          });
 
-        await connection.query(
-          "UPDATE orders SET hasPendingEdit = 1, pendingEditData = ? WHERE id = ?",
-          [pendingEditData, safeId]
-        );
+          const updateFields: string[] = [];
+          const updateParams: any[] = [];
 
-        await connection.query(`
-          INSERT INTO order_history (orderId, status, updatedAt, comment)
-          VALUES (?, ?, ?, 'ثبت اصلاحیه و ویرایش مشخصات سفارش توسط نمایندگی فروش (در انتظار بررسی و تایید مدیر بازرگانی)')
-        `, [safeId, currentStatus, updatedAt]);
+          if (cleanEditData.customerName !== undefined) {
+            if (!cleanEditData.customerName) {
+              await connection.rollback();
+              return sendApiError(res, 400, "نام مشتری نمی‌تواند خالی باشد.");
+            }
+            updateFields.push("customerName = ?");
+            updateParams.push(cleanEditData.customerName);
+          }
+          if (cleanEditData.buyerName !== undefined) { updateFields.push("buyerName = ?"); updateParams.push(cleanEditData.buyerName || null); }
+          if (cleanEditData.phoneNumber !== undefined) { updateFields.push("phoneNumber = ?"); updateParams.push(cleanEditData.phoneNumber); }
+          if (cleanEditData.destinationCity !== undefined) {
+            if (!cleanEditData.destinationCity) {
+              await connection.rollback();
+              return sendApiError(res, 400, "شهر مقصد نمی‌تواند خالی باشد.");
+            }
+            updateFields.push("destinationCity = ?");
+            updateParams.push(cleanEditData.destinationCity);
+          }
+          if (cleanEditData.exactAddress !== undefined) { updateFields.push("exactAddress = ?"); updateParams.push(cleanEditData.exactAddress || null); }
+          if (cleanEditData.deliveryLocationUrl !== undefined) { updateFields.push("deliveryLocationUrl = ?"); updateParams.push(cleanEditData.deliveryLocationUrl || null); }
+          if (resolvedDirectProducts.updateItemsJson !== undefined) {
+            updateFields.push("itemsJson = ?");
+            updateParams.push(resolvedDirectProducts.updateItemsJson);
+          }
+          if (resolvedDirectProducts.validatedQuantity !== undefined) {
+            updateFields.push("quantity = ?");
+            updateParams.push(resolvedDirectProducts.validatedQuantity);
+          } else if (cleanEditData.quantity !== undefined) {
+            updateFields.push("quantity = ?");
+            updateParams.push(cleanEditData.quantity);
+          }
+          if (resolvedDirectProducts.updateProductName !== undefined) {
+            updateFields.push("productName = ?");
+            updateParams.push(resolvedDirectProducts.updateProductName);
+          }
+          if (resolvedDirectProducts.updateProductId !== undefined) {
+            updateFields.push("productId = ?");
+            updateParams.push(resolvedDirectProducts.updateProductId);
+          }
+          if (cleanEditData.unit !== undefined) {
+            if (!cleanEditData.unit) {
+              await connection.rollback();
+              return sendApiError(res, 400, "واحد سفارش نمی‌تواند خالی باشد.");
+            }
+            updateFields.push("unit = ?");
+            updateParams.push(cleanEditData.unit);
+          }
+          if (cleanEditData.notes !== undefined) { updateFields.push("notes = ?"); updateParams.push(cleanEditData.notes || null); }
+          if (cleanEditData.vehicleType !== undefined) { updateFields.push("vehicleType = ?"); updateParams.push(cleanEditData.vehicleType || null); }
+          if (cleanEditData.paymentTrackingCode !== undefined) { updateFields.push("paymentTrackingCode = ?"); updateParams.push(cleanEditData.paymentTrackingCode || null); }
+          if (cleanEditData.paymentReceiptUrl !== undefined) { updateFields.push("paymentReceiptUrl = ?"); updateParams.push(cleanEditData.paymentReceiptUrl || null); }
+          if (cleanEditData.paymentReceiptName !== undefined) { updateFields.push("paymentReceiptName = ?"); updateParams.push(cleanEditData.paymentReceiptName || null); }
+          if (cleanEditData.isExportOrder !== undefined) { updateFields.push("isExportOrder = ?"); updateParams.push(cleanEditData.isExportOrder ? 1 : 0); }
+          if (cleanEditData.destinationCountry !== undefined) { updateFields.push("destinationCountry = ?"); updateParams.push(cleanEditData.destinationCountry || null); }
+
+          updateFields.push("hasPendingEdit = 0");
+          updateFields.push("pendingEditData = NULL");
+          updateParams.push(safeId);
+
+          await connection.query(`UPDATE orders SET ${updateFields.join(", ")} WHERE id = ?`, updateParams);
+
+          const directEditComment = callerRole === "SALES_MANAGER"
+            ? "ویرایش مستقیم سفارش توسط مدیر بازرگانی"
+            : "ویرایش مستقیم مشخصات سفارش در مرحلهٔ در انتظار تأیید";
+
+          await connection.query(`
+            INSERT INTO order_history (orderId, status, updatedAt, comment)
+            VALUES (?, ?, ?, ?)
+          `, [safeId, currentStatus, updatedAt, directEditComment]);
+        } else {
+          const pendingEditData = JSON.stringify({
+            ...cleanEditData,
+            editedAt: updatedAt,
+            editSuspendedPreviousStatus: "APPROVED_BY_SALES"
+          });
+
+          await connection.query(
+            "UPDATE orders SET hasPendingEdit = 1, pendingEditData = ? WHERE id = ?",
+            [pendingEditData, safeId]
+          );
+
+          await connection.query(`
+            INSERT INTO order_history (orderId, status, updatedAt, comment)
+            VALUES (?, ?, ?, 'ثبت اصلاحیه و ویرایش مشخصات سفارش توسط نمایندگی فروش (در انتظار بررسی و تایید مدیر بازرگانی)')
+          `, [safeId, currentStatus, updatedAt]);
+        }
 
         await connection.commit();
         clearAllRouteCaches();
@@ -2631,7 +2906,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
   });
 
   // Sales Manager approves pending edits (applies changes, retains priority & status)
-  app.patch("/api/orders/:id/approve-edit", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.patch("/api/orders/:id/approve-edit", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
@@ -2641,11 +2916,22 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [rows] = await connection.query("SELECT * FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(rows[0], req.user);
+        const [rows] = await connection.query("SELECT * FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(rows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
           return sendApiError(res, check.status, check.message);
+        }
+        const stageCheck = checkOrderStageForMutation(rows[0]?.status, req.user, {
+          default: ["PENDING_APPROVAL", "APPROVED_BY_SALES"]
+        });
+        if (!stageCheck.allowed) {
+          await connection.rollback();
+          return sendApiError(res, stageCheck.status, stageCheck.message);
+        }
+        if (!hasPendingOrderEdit(rows[0])) {
+          await connection.rollback();
+          return sendApiError(res, 400, "هیچ درخواست ویرایش معلقی برای این سفارش وجود ندارد.");
         }
 
         const order = rows[0];
@@ -2678,6 +2964,14 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         const updateFields: string[] = [];
         const updateParams: any[] = [];
 
+        if (edits.customerName !== undefined) {
+          if (typeof edits.customerName !== "string" || !edits.customerName.trim()) {
+            await connection.rollback();
+            return sendApiError(res, 400, "نام مشتری نمی‌تواند خالی باشد.");
+          }
+          updateFields.push("customerName = ?");
+          updateParams.push(edits.customerName);
+        }
         if (edits.buyerName !== undefined) { updateFields.push("buyerName = ?"); updateParams.push(edits.buyerName || null); }
         if (edits.phoneNumber !== undefined) { updateFields.push("phoneNumber = ?"); updateParams.push(edits.phoneNumber || null); }
         if (edits.destinationCity !== undefined) { updateFields.push("destinationCity = ?"); updateParams.push(edits.destinationCity || null); }
@@ -2741,12 +3035,12 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
   });
 
   // Dismiss recently edited banner
-  app.patch("/api/orders/:id/dismiss-edit-notice", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN", "REPRESENTATIVE"), async (req, res) => {
+  app.patch("/api/orders/:id/dismiss-edit-notice", authenticate, authorize("SALES_MANAGER", "REPRESENTATIVE"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
-      const [ordRows] = await db.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-      const check = checkOrderOwnership(ordRows[0], req.user);
+      const [ordRows] = await db.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit FROM orders WHERE id = ?", [safeId]) as any[];
+      const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
       if (!check.allowed) {
         return sendApiError(res, check.status, check.message);
       }
@@ -2761,7 +3055,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
   });
 
   // Sales Manager rejects pending edits
-  app.patch("/api/orders/:id/reject-edit", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.patch("/api/orders/:id/reject-edit", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
@@ -2771,12 +3065,22 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
+        }
+        const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
+          default: ["PENDING_APPROVAL", "APPROVED_BY_SALES", "SENT_TO_FACTORY", "VEHICLE_ASSIGNED", "WAREHOUSE_LOADED"]
+        });
+        if (!stageCheck.allowed) {
+          await connection.rollback();
+          return sendApiError(res, stageCheck.status, stageCheck.message);
+        }
+        if (!hasPendingOrderEdit(ordRows[0])) {
+          await connection.rollback();
+          return sendApiError(res, 400, "هیچ درخواست ویرایش معلقی برای این سفارش وجود ندارد.");
         }
         const currentStatus = ordRows[0]?.status || 'PENDING_APPROVAL';
 
@@ -2802,7 +3106,171 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.patch("/api/orders/:id/approve", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  // Sales Manager applies, updates, or removes an order-specific discount on order items
+  app.patch("/api/orders/:id/discount", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
+    try {
+      const db = getDbPool();
+      const safeId = validateId(req.params.id, "شناسه سفارش");
+      if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+        return sendApiError(res, 400, "بدنه درخواست تخفیف باید یک آبجکت JSON معتبر باشد.");
+      }
+      const safeReason = sanitizeString(req.body.reason, {
+        allowEmpty: false,
+        maxLength: 500,
+        fieldName: "دلیل تخفیف"
+      });
+      if (!Array.isArray(req.body.items)) {
+        return sendApiError(res, 400, "فهرست اقلام تخفیف نامعتبر است.");
+      }
+      const requestedItems = req.body.items;
+
+      const roundMoney = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
+      const allowedDiscountTypes = ["NONE", "PERCENT", "AMOUNT", "FINAL"];
+
+      const connection = await db.getConnection();
+      try {
+        await connection.beginTransaction();
+
+        const [ordRows] = await connection.query("SELECT * FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const order = Array.isArray(ordRows) ? ordRows[0] : undefined;
+        const check = checkOrderOwnership(order, req.user, { mode: "write" });
+        if (!check.allowed) {
+          await connection.rollback();
+          return sendApiError(res, check.status, check.message);
+        }
+        const stageCheck = checkOrderStageForMutation(order?.status, req.user, {
+          default: ["PENDING_APPROVAL", "APPROVED_BY_SALES"]
+        });
+        if (!stageCheck.allowed) {
+          await connection.rollback();
+          return sendApiError(res, stageCheck.status, stageCheck.message);
+        }
+        if (hasPendingOrderEdit(order)) {
+          await connection.rollback();
+          return sendApiError(res, 409, "ابتدا اصلاحیه در انتظار تأیید این سفارش را تعیین تکلیف کنید.");
+        }
+
+        let currentItems: CompactOrderItem[] = [];
+        if (order?.itemsJson !== undefined && order?.itemsJson !== null && String(order.itemsJson).trim() !== "") {
+          const parsedExisting = parseAndValidateOrderItems(order.itemsJson);
+          if (!parsedExisting || parsedExisting.length === 0) {
+            await connection.rollback();
+            return sendApiError(res, 400, "اقلام فعلی سفارش (itemsJson) نامعتبر هستند.");
+          }
+          currentItems = parsedExisting;
+        } else {
+          const fallbackId = order?.productId !== null && order?.productId !== undefined ? String(order.productId).trim() : "";
+          const fallbackQty = Number(order?.quantity);
+          if (!fallbackId || !Number.isInteger(fallbackQty) || fallbackQty <= 0) {
+            await connection.rollback();
+            return sendApiError(res, 400, "اقلام فعلی سفارش برای اعمال تخفیف نامعتبر هستند.");
+          }
+          currentItems = [{ id: fallbackId, q: fallbackQty }];
+        }
+
+        if (requestedItems.length !== currentItems.length) {
+          await connection.rollback();
+          return sendApiError(res, 400, "تعداد اقلام ارسالی برای تخفیف با اقلام سفارش مطابقت ندارد.");
+        }
+
+        const catalogMap = await validateOrderProductsInCatalog(
+          connection,
+          currentItems.map((item) => item.id),
+          { lockForUpdate: true }
+        );
+
+        const actorName = req.user?.fullName || req.user?.username || "مدیر بازرگانی";
+        const updatedItems: any[] = [];
+        const discountSummaries: string[] = [];
+        let hasAnyDiscount = false;
+
+        for (let i = 0; i < currentItems.length; i++) {
+          const item = currentItems[i];
+          const requested = requestedItems[i];
+          if (!requested || typeof requested !== "object" || Array.isArray(requested)) {
+            await connection.rollback();
+            return sendApiError(res, 400, "اطلاعات تخفیف یکی از اقلام نامعتبر است.");
+          }
+          const discountType = requested.discountType === undefined || requested.discountType === null || requested.discountType === ""
+            ? "NONE"
+            : String(requested.discountType).trim().toUpperCase();
+          if (!allowedDiscountTypes.includes(discountType)) {
+            await connection.rollback();
+            return sendApiError(res, 400, "نوع تخفیف نامعتبر است. مقادیر مجاز: NONE، PERCENT، AMOUNT، FINAL.");
+          }
+          const basePrice = catalogMap.get(item.id)!.pricePerUnit;
+          let finalPrice = basePrice;
+          let normalizedValue: number | undefined;
+
+          if (discountType !== "NONE") {
+            try {
+              normalizedValue = validateNumber(requested.discountValue, "مقدار تخفیف", { min: 0, required: true });
+            } catch {
+              await connection.rollback();
+              return sendApiError(res, 400, "مقدار تخفیف نامعتبر است.");
+            }
+            if (discountType === "PERCENT") {
+              if (normalizedValue <= 0 || normalizedValue >= 100) {
+                await connection.rollback();
+                return sendApiError(res, 400, "درصد تخفیف باید بزرگ‌تر از صفر و کمتر از ۱۰۰ باشد.");
+              }
+              finalPrice = roundMoney(basePrice * (1 - normalizedValue / 100));
+            } else if (discountType === "AMOUNT") {
+              if (normalizedValue <= 0 || normalizedValue >= basePrice) {
+                await connection.rollback();
+                return sendApiError(res, 400, "مبلغ تخفیف باید بزرگ‌تر از صفر و کمتر از قیمت پایه باشد.");
+              }
+              finalPrice = roundMoney(basePrice - normalizedValue);
+            } else {
+              if (normalizedValue <= 0 || normalizedValue > basePrice) {
+                await connection.rollback();
+                return sendApiError(res, 400, "قیمت نهایی اختصاصی باید بزرگ‌تر از صفر و حداکثر برابر قیمت پایه باشد.");
+              }
+              finalPrice = roundMoney(normalizedValue);
+            }
+            if (!Number.isFinite(finalPrice) || finalPrice <= 0 || finalPrice > basePrice) {
+              await connection.rollback();
+              return sendApiError(res, 400, "قیمت نهایی پس از تخفیف نامعتبر است.");
+            }
+          }
+
+          const isDiscounted = discountType !== "NONE" && finalPrice < basePrice;
+          const storedItem: any = { id: item.id, q: item.q, bp: basePrice, p: isDiscounted ? finalPrice : basePrice };
+          if (isDiscounted) {
+            storedItem.dt = discountType;
+            storedItem.dv = normalizedValue;
+            hasAnyDiscount = true;
+            discountSummaries.push(`${item.id}: ${basePrice} → ${finalPrice}`);
+          }
+          updatedItems.push(storedItem);
+        }
+
+        await connection.query("UPDATE orders SET itemsJson = ? WHERE id = ?", [JSON.stringify(updatedItems), safeId]);
+
+        const historyComment = hasAnyDiscount
+          ? `اعمال تخفیف موردی توسط مدیر بازرگانی (${actorName}) — دلیل: ${safeReason} — اقلام: ${discountSummaries.join(" | ")}`
+          : `عدم اعمال/حذف تخفیف موردی توسط مدیر بازرگانی (${actorName}) — دلیل: ${safeReason}`;
+
+        await connection.query(`
+          INSERT INTO order_history (orderId, status, updatedAt, comment)
+          VALUES (?, ?, ?, ?)
+        `, [safeId, order.status, new Date().toISOString(), historyComment]);
+
+        await connection.commit();
+        clearAllRouteCaches();
+        res.json({ success: true });
+      } catch (txErr) {
+        await connection.rollback();
+        throw txErr;
+      } finally {
+        connection.release();
+      }
+    } catch (err: any) {
+      console.error("Error in PATCH /api/orders/:id/discount:", err);
+      return handleServerError(res, err, req.originalUrl || req.url);
+    }
+  });
+  app.patch("/api/orders/:id/approve", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
@@ -2813,11 +3281,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
         const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
@@ -2825,8 +3292,11 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         });
         if (!stageCheck.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, stageCheck.status, stageCheck.message);
+        }
+        if (isOrderWorkflowSuspendedByPendingEdit(ordRows[0])) {
+          await connection.rollback();
+          return sendApiError(res, 403, EDIT_SUSPENSION_WORKFLOW_BLOCK_MESSAGE);
         }
 
         await connection.query("UPDATE orders SET status = ? WHERE id = ?", [status, safeId]);
@@ -2850,7 +3320,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.patch("/api/orders/:id/reject", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.patch("/api/orders/:id/reject", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
@@ -2862,11 +3332,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
         const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
@@ -2874,11 +3343,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         });
         if (!stageCheck.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, stageCheck.status, stageCheck.message);
         }
 
-        await connection.query("UPDATE orders SET status = ?, rejectionReason = ? WHERE id = ?", [status, safeReason, safeId]);
+        await connection.query("UPDATE orders SET status = ?, rejectionReason = ?, hasPendingEdit = 0, pendingEditData = NULL WHERE id = ?", [status, safeReason, safeId]);
         await connection.query(`
           INSERT INTO order_history (orderId, status, updatedAt, comment)
           VALUES (?, ?, ?, ?)
@@ -2899,7 +3367,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.patch("/api/orders/:id/dispatch-factory", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.patch("/api/orders/:id/dispatch-factory", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
@@ -2911,11 +3379,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
         const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
@@ -2923,8 +3390,11 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         });
         if (!stageCheck.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, stageCheck.status, stageCheck.message);
+        }
+        if (isOrderWorkflowSuspendedByPendingEdit(ordRows[0])) {
+          await connection.rollback();
+          return sendApiError(res, 403, EDIT_SUSPENSION_WORKFLOW_BLOCK_MESSAGE);
         }
 
         await connection.query("UPDATE orders SET status = ?, sentToFactoryAt = ? WHERE id = ?", [status, updatedAt, safeId]);
@@ -2948,7 +3418,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.post("/api/orders/bulk-approve", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.post("/api/orders/bulk-approve", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const { orderIds } = req.body || {};
@@ -2979,6 +3449,12 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         let changedCount = 0;
 
         for (const orderId of targetIds) {
+          if (isEditSuspensionStrict()) {
+            const [pendingOrderRows] = await connection.query("SELECT * FROM orders WHERE id = ? FOR UPDATE", [orderId]) as any[];
+            if (hasPendingOrderEdit(pendingOrderRows[0])) {
+              continue;
+            }
+          }
           const [updateResult] = await connection.query(
             "UPDATE orders SET status = ? WHERE id = ? AND status = 'PENDING_APPROVAL'",
             [status, orderId]
@@ -3013,7 +3489,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       return handleServerError(res, err, req.originalUrl || req.url);
     }
   });
-  app.post("/api/orders/bulk-dispatch", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.post("/api/orders/bulk-dispatch", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const [approvedRows] = await db.query(
@@ -3034,6 +3510,12 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         let changedCount = 0;
 
         for (const orderId of targetIds) {
+          if (isEditSuspensionStrict()) {
+            const [pendingOrderRows] = await connection.query("SELECT * FROM orders WHERE id = ? FOR UPDATE", [orderId]) as any[];
+            if (hasPendingOrderEdit(pendingOrderRows[0])) {
+              continue;
+            }
+          }
           const updatedAt = new Date().toISOString();
 
           const [updateResult] = await connection.query(
@@ -3070,20 +3552,53 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       return handleServerError(res, err, req.originalUrl || req.url);
     }
   });
-  app.put("/api/orders/reorder-priorities", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.put("/api/orders/reorder-priorities", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const sortedOrders = validateArray(req.body.sortedOrders, "لیست اولویت‌ها", { minLength: 1 });
       
       const sanitizedList = sortedOrders.map((item: any) => ({
         id: validateId(item?.id, "شناسه سفارش"),
-        priorityIndex: validateNumber(item?.priorityIndex, "اولویت سفارش", { min: 0 })
+        priorityIndex: validateNumber(item?.priorityIndex, "اولویت سفارش", {
+          min: 0,
+          max: Number.MAX_SAFE_INTEGER,
+          integer: true
+        })
       }));
 
       const connection = await db.getConnection();
       try {
         await connection.beginTransaction();
         for (const item of sanitizedList) {
+          const [ordRows] = await connection.query(
+            "SELECT id, status, shippingCompanyId, priorityIndex FROM orders WHERE id = ? FOR UPDATE",
+            [item.id]
+          ) as any[];
+          const existingOrder = Array.isArray(ordRows) ? ordRows[0] : undefined;
+          if (!existingOrder) {
+            await connection.rollback();
+            return sendApiError(res, 404, "سفارش مورد نظر یافت نشد.");
+          }
+
+          const currentStatus = String(existingOrder.status || "").trim().toUpperCase();
+          const hasShippingCompany = Boolean(
+            existingOrder.shippingCompanyId !== null &&
+            existingOrder.shippingCompanyId !== undefined &&
+            String(existingOrder.shippingCompanyId).trim() !== ""
+          );
+          const isAllowedForReorder =
+            currentStatus === "APPROVED_BY_SALES" ||
+            (currentStatus === "SENT_TO_FACTORY" && !hasShippingCompany);
+
+          if (!isAllowedForReorder) {
+            const currentPriority = Number(existingOrder.priorityIndex ?? 0);
+            if (currentPriority === item.priorityIndex) {
+              continue;
+            }
+            await connection.rollback();
+            return sendApiError(res, 403, "تغییر اولویت برای سفارش در این وضعیت مجاز نمی‌باشد.");
+          }
+
           await connection.query("UPDATE orders SET priorityIndex = ? WHERE id = ?", [item.priorityIndex, item.id]);
         }
         await connection.commit();
@@ -3101,7 +3616,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.patch("/api/orders/:id/assign-vehicle", authenticate, authorize("FACTORY_TRANSPORT", "SHIPPING_COMPANY", "SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.patch("/api/orders/:id/assign-vehicle", authenticate, authorize("FACTORY_TRANSPORT", "SHIPPING_COMPANY", "SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
@@ -3133,11 +3648,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
         const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
@@ -3146,8 +3660,11 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         });
         if (!stageCheck.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, stageCheck.status, stageCheck.message);
+        }
+        if (isOrderWorkflowSuspendedByPendingEdit(ordRows[0])) {
+          await connection.rollback();
+          return sendApiError(res, 403, EDIT_SUSPENSION_WORKFLOW_BLOCK_MESSAGE);
         }
 
         const finalShippingCompanyId = effectiveShippingCompanyId || ordRows[0]?.shippingCompanyId || null;
@@ -3179,7 +3696,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
           ) as any[];
 
           if (!existingDrivers || existingDrivers.length === 0) {
-            const newDriverId = `drv-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+            const newDriverId = generateUniqueId("drv");
             await connection.query(
               "INSERT INTO permanent_drivers (id, driverName, driverPhone, licensePlate, vehicleType, shippingAgency, shippingCompanyId, nationalCode, smartCardNumber, isEnabled) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 1)",
               [newDriverId, safeDriverName, safeDriverPhone, safeLicensePlate, safeVehicleType || 'تریلی ۱۸ چرخ لبه‌دار', safeShippingAgency || null, finalShippingCompanyId]
@@ -3204,7 +3721,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.patch("/api/orders/:id/request-transport", authenticate, authorize("FACTORY_TRANSPORT", "SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.patch("/api/orders/:id/request-transport", authenticate, authorize("FACTORY_TRANSPORT", "SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
@@ -3216,11 +3733,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
         const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
@@ -3229,8 +3745,11 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         });
         if (!stageCheck.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, stageCheck.status, stageCheck.message);
+        }
+        if (isOrderWorkflowSuspendedByPendingEdit(ordRows[0])) {
+          await connection.rollback();
+          return sendApiError(res, 403, EDIT_SUSPENSION_WORKFLOW_BLOCK_MESSAGE);
         }
 
         await connection.query(`
@@ -3260,39 +3779,74 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.patch("/api/orders/:id/return-to-sales", authenticate, authorize("FACTORY_TRANSPORT", "SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.patch("/api/orders/:id/return-to-sales", authenticate, authorize("FACTORY_TRANSPORT", "SALES_MANAGER", "SHIPPING_COMPANY"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
-      const safeReason = sanitizeString(req.body.reason, { maxLength: 500 });
+      if (req.body?.reason !== undefined && req.body?.reason !== null && typeof req.body.reason !== "string") {
+        return sendApiError(res, 400, "دلیل استرداد باید یک رشته متنی معتبر باشد.");
+      }
+      const safeReason = sanitizeString(req.body?.reason, { allowEmpty: false, maxLength: 500, fieldName: "دلیل استرداد" });
       const updatedAt = new Date().toISOString();
       const status = "APPROVED_BY_SALES";
 
-      const returnReasonText = safeReason ? `استرداد توسط باربری همکار: ${safeReason}` : "استرداد و انصراف باربری از تامین وسیله نقلیه";
+      const returnReasonText = `استرداد توسط باربری همکار: ${safeReason}`;
 
       const connection = await db.getConnection();
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query(
+          "SELECT id, status, agentCode, shippingCompanyId, shippingAgency, vehicleType, driverName, driverPhone, licensePlate, billOfLadingNumber, estimatedArrival FROM orders WHERE id = ? FOR UPDATE",
+          [safeId]
+        ) as any[];
+        const currentOrder = Array.isArray(ordRows) ? ordRows[0] : undefined;
+        const check = checkOrderOwnership(currentOrder, req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
-        const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
+        const stageCheck = checkOrderStageForMutation(currentOrder?.status, req.user, {
           default: ["SENT_TO_FACTORY", "VEHICLE_ASSIGNED"]
         });
         if (!stageCheck.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, stageCheck.status, stageCheck.message);
         }
+
+        const fmtSnapVal = (val: any): string => {
+          if (val === null || val === undefined) return "—";
+          const s = String(val).trim();
+          return s.length > 0 ? s : "—";
+        };
+        const agencySnap = (() => {
+          const agency = currentOrder?.shippingAgency ? String(currentOrder.shippingAgency).trim() : "";
+          const scId = currentOrder?.shippingCompanyId ? String(currentOrder.shippingCompanyId).trim() : "";
+          if (agency && scId) return `${agency} (${scId})`;
+          if (agency) return agency;
+          if (scId) return scId;
+          return "—";
+        })();
+        const fleetSnapshot = [
+          `وضعیت قبلی: ${fmtSnapVal(currentOrder?.status)}`,
+          `باربری/شرکت حمل: ${agencySnap}`,
+          `نوع وسیله: ${fmtSnapVal(currentOrder?.vehicleType)}`,
+          `نام راننده: ${fmtSnapVal(currentOrder?.driverName)}`,
+          `تلفن راننده: ${fmtSnapVal(currentOrder?.driverPhone)}`,
+          `پلاک: ${fmtSnapVal(currentOrder?.licensePlate)}`,
+          `شماره بارنامه: ${fmtSnapVal(currentOrder?.billOfLadingNumber)}`
+        ].join(" | ");
+        const historyComment = `⚠️ ${returnReasonText} (بازگشت به کارتابل مدیر فروش کارخانه) | سابقهٔ ناوگان پیش از استرداد: ${fleetSnapshot}`;
+
+        await connection.query(
+          "UPDATE orders SET priorityIndex = priorityIndex + 1 WHERE status = 'APPROVED_BY_SALES' AND id <> ?",
+          [safeId]
+        );
 
         await connection.query(`
           UPDATE orders SET 
             status = ?,
+            priorityIndex = 0,
             shippingCompanyId = NULL,
             shippingAgency = NULL,
             vehicleType = NULL,
@@ -3307,7 +3861,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         await connection.query(`
           INSERT INTO order_history (orderId, status, updatedAt, comment)
           VALUES (?, ?, ?, ?)
-        `, [safeId, status, updatedAt, `⚠️ ${returnReasonText} (بازگشت به کارتابل مدیر فروش کارخانه)`]);
+        `, [safeId, status, updatedAt, historyComment]);
 
         await connection.commit();
         clearAllRouteCaches();
@@ -3325,7 +3879,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
   });
 
   // FLEET / VEHICLE EDITING BY SHIPPING COMPANY OR FACTORY TRANSPORT
-  app.patch("/api/orders/:id/update-vehicle", authenticate, authorize("SHIPPING_COMPANY", "FACTORY_TRANSPORT", "SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.patch("/api/orders/:id/update-vehicle", authenticate, authorize("SHIPPING_COMPANY", "FACTORY_TRANSPORT", "SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
@@ -3342,11 +3896,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
         const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
@@ -3355,8 +3908,11 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         });
         if (!stageCheck.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, stageCheck.status, stageCheck.message);
+        }
+        if (isOrderWorkflowSuspendedByPendingEdit(ordRows[0])) {
+          await connection.rollback();
+          return sendApiError(res, 403, EDIT_SUSPENSION_WORKFLOW_BLOCK_MESSAGE);
         }
 
         await connection.query(`
@@ -3384,7 +3940,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
           ) as any[];
 
           if (!existingDrivers || existingDrivers.length === 0) {
-            const newDriverId = `drv-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+            const newDriverId = generateUniqueId("drv");
             const orderScId = ordRows[0]?.shippingCompanyId || (normalizeRole(req.user!.role) === "SHIPPING_COMPANY" ? req.user?.shippingCompanyId : null) || null;
             await connection.query(
               "INSERT INTO permanent_drivers (id, driverName, driverPhone, licensePlate, vehicleType, shippingAgency, shippingCompanyId, nationalCode, smartCardNumber, isEnabled) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 1)",
@@ -3411,7 +3967,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
   });
 
   // WAREHOUSE DISCREPANCY REPORT & RETURN TO SALES
-  app.patch("/api/orders/:id/warehouse-discrepancy", authenticate, authorize("PRODUCT_WAREHOUSE", "SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.patch("/api/orders/:id/warehouse-discrepancy", authenticate, authorize("PRODUCT_WAREHOUSE", "SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
@@ -3433,11 +3989,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
         const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
@@ -3446,8 +4001,11 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         });
         if (!stageCheck.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, stageCheck.status, stageCheck.message);
+        }
+        if (isOrderWorkflowSuspendedByPendingEdit(ordRows[0])) {
+          await connection.rollback();
+          return sendApiError(res, 403, EDIT_SUSPENSION_WORKFLOW_BLOCK_MESSAGE);
         }
 
         await connection.query(`
@@ -3477,7 +4035,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
   });
 
   // 1. WAREHOUSE LOADING & EXIT PERMIT ISSUANCE
-  app.patch("/api/orders/:id/warehouse-load", authenticate, authorize("PRODUCT_WAREHOUSE", "SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.patch("/api/orders/:id/warehouse-load", authenticate, authorize("PRODUCT_WAREHOUSE", "SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
@@ -3491,7 +4049,9 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       const warehouseKeeperName = sanitizeString(req.body.warehouseKeeperName, { maxLength: 100, defaultValue: "مسئول انبار محصول" });
       const warehouseNotes = sanitizeString(req.body.warehouseNotes, { maxLength: 1000 });
       const productionBatch = sanitizeString(req.body.productionBatch, { maxLength: 100 });
-      const packageQualityConfirmed = !!req.body.packageQualityConfirmed;
+      // Must be explicitly confirmed (true); missing or non-boolean values are rejected.
+      const packageQualityConfirmed = req.body.packageQualityConfirmed === true;
+      const strappingConfirmed = req.body.strappingConfirmed === true;
       
       const loadedAt = new Date().toISOString();
       const settings = getSystemSettings();
@@ -3510,7 +4070,8 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         loadedAt,
         warehouseNotes: warehouseNotes || null,
         productionBatch: productionBatch || null,
-        packageQualityConfirmed
+        packageQualityConfirmed,
+        strappingConfirmed
       };
 
       const warehouseDetailsJson = JSON.stringify(warehouseDetailsObj);
@@ -3519,11 +4080,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
         const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
@@ -3531,8 +4091,15 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         });
         if (!stageCheck.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, stageCheck.status, stageCheck.message);
+        }
+        if (isOrderWorkflowSuspendedByPendingEdit(ordRows[0])) {
+          await connection.rollback();
+          return sendApiError(res, 403, EDIT_SUSPENSION_WORKFLOW_BLOCK_MESSAGE);
+        }
+        if (!packageQualityConfirmed || !strappingConfirmed) {
+          await connection.rollback();
+          return sendApiError(res, 400, "تأیید صریح کنترل کیفی سلامت پالت‌ها (packageQualityConfirmed) و تسمه‌کشی استاندارد (strappingConfirmed) پیش از ثبت بارگیری الزامی است.");
         }
 
         await connection.query(`
@@ -3592,7 +4159,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
   });
 
   // SECURITY GATE DETAIN & INTERCEPT ORDER
-  app.patch("/api/orders/:id/security-detain", authenticate, authorize("SECURITY_GATE", "SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.patch("/api/orders/:id/security-detain", authenticate, authorize("SECURITY_GATE", "SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
@@ -3614,11 +4181,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
         const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
@@ -3626,8 +4192,11 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         });
         if (!stageCheck.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, stageCheck.status, stageCheck.message);
+        }
+        if (isOrderWorkflowSuspendedByPendingEdit(ordRows[0])) {
+          await connection.rollback();
+          return sendApiError(res, 403, EDIT_SUSPENSION_WORKFLOW_BLOCK_MESSAGE);
         }
 
         await connection.query(`
@@ -3663,7 +4232,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
   });
 
   // 2. SECURITY GATE FINAL CLEARANCE & DISPATCH
-  app.patch("/api/orders/:id/security-clearance", authenticate, authorize("SECURITY_GATE", "SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.patch("/api/orders/:id/security-clearance", authenticate, authorize("SECURITY_GATE", "SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
@@ -3675,15 +4244,22 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       const gateExitAt = new Date().toISOString();
       const status = "LOADED_AND_DISPATCHED";
 
+      // Security gate checklist: each item must be explicitly confirmed (true).
+      // Missing, false, or non-boolean values are rejected instead of being treated as confirmed.
+      const gateChecklist = {
+        plateMatchConfirmed: req.body.plateMatchConfirmed === true,
+        driverIdConfirmed: req.body.driverIdConfirmed === true,
+        permitMatchConfirmed: req.body.permitMatchConfirmed === true,
+        billOfLadingChecked: req.body.billOfLadingChecked === true,
+        warehouseSlipChecked: req.body.warehouseSlipChecked === true
+      };
+      const gateChecklistIncomplete = Object.values(gateChecklist).some((confirmed) => !confirmed);
+
       const securityGateDetailsObj = {
         gatePassNumber: safeGatePass,
         officerName: safeOfficerName,
         gateExitAt,
-        plateMatchConfirmed: req.body.plateMatchConfirmed !== false,
-        driverIdConfirmed: req.body.driverIdConfirmed !== false,
-        permitMatchConfirmed: req.body.permitMatchConfirmed !== false,
-        billOfLadingChecked: req.body.billOfLadingChecked !== false,
-        warehouseSlipChecked: req.body.warehouseSlipChecked !== false,
+        ...gateChecklist,
         sealNumber: safeSeal || null,
         securityNotes: safeNotes || null
       };
@@ -3694,11 +4270,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
         const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
@@ -3706,8 +4281,15 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         });
         if (!stageCheck.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, stageCheck.status, stageCheck.message);
+        }
+        if (isOrderWorkflowSuspendedByPendingEdit(ordRows[0])) {
+          await connection.rollback();
+          return sendApiError(res, 403, EDIT_SUSPENSION_WORKFLOW_BLOCK_MESSAGE);
+        }
+        if (gateChecklistIncomplete) {
+          await connection.rollback();
+          return sendApiError(res, 400, "تأیید صریح تمام آیتم‌های چک‌لیست بازرسی گیت (تطبیق پلاک، هویت راننده، انطباق پروانه خروج، کنترل بارنامه رسمی و برگ خروج انبار) پیش از صدور پروانه خروج الزامی است.");
         }
 
         await connection.query(`
@@ -3754,7 +4336,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.patch("/api/orders/:id/dispatch", authenticate, authorize("FACTORY_TRANSPORT", "SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
+  app.patch("/api/orders/:id/dispatch", authenticate, authorize("FACTORY_TRANSPORT", "SALES_MANAGER"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه سفارش");
@@ -3765,20 +4347,35 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       try {
         await connection.beginTransaction();
 
-        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId FROM orders WHERE id = ?", [safeId]) as any[];
-        const check = checkOrderOwnership(ordRows[0], req.user);
+        const [ordRows] = await connection.query("SELECT id, status, agentCode, shippingCompanyId, hasPendingEdit, securityDetained FROM orders WHERE id = ? FOR UPDATE", [safeId]) as any[];
+        const check = checkOrderOwnership(ordRows[0], req.user, { mode: "write" });
         if (!check.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, check.status, check.message);
         }
         const stageCheck = checkOrderStageForMutation(ordRows[0]?.status, req.user, {
-          default: ["VEHICLE_ASSIGNED", "WAREHOUSE_LOADED"]
+          default: ["WAREHOUSE_LOADED"]
         });
         if (!stageCheck.allowed) {
           await connection.rollback();
-          connection.release();
           return sendApiError(res, stageCheck.status, stageCheck.message);
+        }
+        if (isOrderWorkflowSuspendedByPendingEdit(ordRows[0])) {
+          await connection.rollback();
+          return sendApiError(res, 403, EDIT_SUSPENSION_WORKFLOW_BLOCK_MESSAGE);
+        }
+        if (getSystemSettings().securityGateEnabled) {
+          await connection.rollback();
+          return sendApiError(res, 403, "با فعال بودن گیت حراست، ترخیص نهایی فقط از مسیر گیت حراست مجاز است.");
+        }
+        const rawSecurityDetained = ordRows[0]?.securityDetained;
+        const hasSecurityDetain = Boolean(
+          rawSecurityDetained &&
+          (typeof rawSecurityDetained !== "string" || (rawSecurityDetained.trim() !== "" && rawSecurityDetained.trim().toLowerCase() !== "null"))
+        );
+        if (hasSecurityDetain) {
+          await connection.rollback();
+          return sendApiError(res, 403, "این سفارش دارای توقف حراستی است و امکان ترخیص ندارد.");
         }
 
         await connection.query("UPDATE orders SET status = ? WHERE id = ?", [status, safeId]);
@@ -3824,8 +4421,8 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
 
       const db = getDbPool();
       const [rows] = await db.query(
-        "SELECT * FROM app_users WHERE phoneNumber = ? OR username = ? OR agentCode = ?",
-        [cleanPhone, cleanPhone, cleanPhone]
+        "SELECT * FROM app_users WHERE phoneNumber = ?",
+        [cleanPhone]
       );
       const matched = rows as any[];
 
@@ -3894,8 +4491,8 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
 
       const db = getDbPool();
       const [rows] = await db.query(
-        "SELECT * FROM app_users WHERE phoneNumber = ? OR username = ? OR agentCode = ?",
-        [cleanPhone, cleanPhone, cleanPhone]
+        "SELECT * FROM app_users WHERE phoneNumber = ?",
+        [cleanPhone]
       );
       const matched = rows as any[];
 
@@ -3953,8 +4550,11 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
   // --- PASSWORD LOGIN ---
   app.post("/api/auth/login-password", async (req, res) => {
     try {
+      // Only explicit boolean true flags request a sandbox shortcut; strings like "false" must not.
+      const isSandboxShortcutRequest =
+        req.body?.isSandbox === true || req.body?.isQuickLogin === true || req.body?.shortcut === true;
       // Reject any sandbox shortcut attempt in production or when sandbox is disabled
-      if (req.body?.isSandbox || req.body?.isQuickLogin || req.body?.shortcut) {
+      if (isSandboxShortcutRequest) {
         if (isProductionEnvironment() || !globalSandboxEnabled) {
           return sendApiError(res, 403, "ورود از طریق میانبر آزمایشی (سندباکس) در این محیط غیرفعال و مسدود است.");
         }
@@ -3962,6 +4562,19 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
 
       const cleanKey = sanitizeString(req.body.loginKey, { allowEmpty: false, maxLength: 100, fieldName: "نام کاربری یا شماره همراه" });
       const cleanPass = sanitizeString(req.body.password, { allowEmpty: false, maxLength: 200, fieldName: "رمز عبور" });
+
+      // Rate limit password login attempts per client IP to prevent online brute forcing (reuses OTP verification limiter).
+      const clientIp = getClientIp(req);
+      const loginRateCheck = await checkVerificationRateLimit(clientIp);
+      if (!loginRateCheck.allowed) {
+        if (loginRateCheck.isServiceUnavailable) {
+          return sendApiError(res, 503, loginRateCheck.error || "سرویس احراز هویت موقتاً در دسترس نیست.");
+        }
+        if (loginRateCheck.retryAfter) {
+          res.setHeader("Retry-After", String(loginRateCheck.retryAfter));
+        }
+        return sendApiError(res, 429, loginRateCheck.error || "تعداد دفعات تلاش ناموفق بیش از حد مجاز است.");
+      }
 
       // In production, strictly reject default demo credentials to prevent unauthorized access to production accounts
       if (isProductionEnvironment() && isDefaultPassword(cleanPass)) {
@@ -3981,6 +4594,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       const matched = rows as any[];
 
       if (matched.length === 0) {
+        const failRec = await recordFailedVerification(clientIp);
+        if (failRec.isServiceUnavailable) {
+          return sendApiError(res, 503, "سرویس احراز هویت موقتاً با اختلال مواجه شده است. لطفاً دقایقی بعد تلاش فرمایید.");
+        }
         return sendApiError(res, 404, "کاربری با این نام کاربری یا شماره همراه یافت نشد.");
       }
 
@@ -3995,6 +4612,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         verifyResult = { valid: true, needsMigration: false };
       }
       if (!verifyResult.valid) {
+        const failRec = await recordFailedVerification(clientIp);
+        if (failRec.isServiceUnavailable) {
+          return sendApiError(res, 503, "سرویس احراز هویت موقتاً با اختلال مواجه شده است. لطفاً دقایقی بعد تلاش فرمایید.");
+        }
         return sendApiError(res, 400, "رمز عبور نادرست است.");
       }
 
@@ -4009,7 +4630,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       // Required ONLY if the account explicitly has mustChangePassword flagged in DB,
       // or if the account's stored password in the database is actually the default password.
       // Sandbox quick-logins in development bypass forced password rotation.
-      const isQuickOrSandbox = Boolean(req.body?.isQuickLogin || req.body?.isSandbox || req.body?.shortcut);
+      const isQuickOrSandbox = isSandboxShortcutRequest;
       const isDbDefault = isDefaultPasswordOrMatches(user.password);
       const isAccountFlagged = Boolean(user.mustChangePassword);
 
@@ -4073,8 +4694,8 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
 
       const db = getDbPool();
       const [rows] = await db.query(
-        "SELECT * FROM app_users WHERE phoneNumber = ? OR username = ? OR agentCode = ?",
-        [cleanPhone, cleanPhone, cleanPhone]
+        "SELECT * FROM app_users WHERE phoneNumber = ?",
+        [cleanPhone]
       );
       const matched = rows as any[];
 
@@ -4144,8 +4765,8 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
 
       const db = getDbPool();
       const [rows] = await db.query(
-        "SELECT * FROM app_users WHERE phoneNumber = ? OR username = ? OR agentCode = ?",
-        [cleanPhone, cleanPhone, cleanPhone]
+        "SELECT * FROM app_users WHERE phoneNumber = ?",
+        [cleanPhone]
       );
       const matched = rows as any[];
 
@@ -4817,7 +5438,19 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
   app.post("/api/auth/unlock", authenticate, async (req, res) => {
     try {
       const cleanPass = sanitizeString(req.body.password, { allowEmpty: false, maxLength: 200, fieldName: "رمز عبور" });
-      const clientIp = req.ip || "127.0.0.1";
+      const clientIp = getClientIp(req);
+
+      // Rate limit unlock password attempts per client IP to prevent brute forcing via /api/auth/unlock.
+      const unlockRateCheck = await checkVerificationRateLimit(clientIp);
+      if (!unlockRateCheck.allowed) {
+        if (unlockRateCheck.isServiceUnavailable) {
+          return sendApiError(res, 503, unlockRateCheck.error || "سرویس احراز هویت موقتاً در دسترس نیست.");
+        }
+        if (unlockRateCheck.retryAfter) {
+          res.setHeader("Retry-After", String(unlockRateCheck.retryAfter));
+        }
+        return sendApiError(res, 429, unlockRateCheck.error || "تعداد دفعات تلاش ناموفق بیش از حد مجاز است.");
+      }
 
       const db = getDbPool();
       const [rows] = await db.query("SELECT * FROM app_users WHERE id = ?", [req.user.id]);
@@ -4837,6 +5470,10 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         verifyResult = { valid: true, needsMigration: false };
       }
       if (!verifyResult.valid) {
+        const failRec = await recordFailedVerification(clientIp);
+        if (failRec.isServiceUnavailable) {
+          return sendApiError(res, 503, "سرویس احراز هویت موقتاً با اختلال مواجه شده است. لطفاً دقایقی بعد تلاش فرمایید.");
+        }
         await logUserActivity({
           userId: user.id,
           userName: user.fullName || user.username,
@@ -4990,16 +5627,6 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         lastSeen: nowMs
       });
 
-      if (username) {
-        onlineUsersMap.set(username, {
-          userId: targetId,
-          username,
-          fullName,
-          role,
-          agentCode,
-          lastSeen: nowMs
-        });
-      }
 
       try {
         const db = getDbPool();
@@ -5052,7 +5679,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
             if (existingUsernames.has(uname)) {
               uname = `rep_${cleanCode}_${Math.floor(1000 + Math.random() * 9000)}`;
             }
-            const userId = `usr-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+            const userId = generateUniqueId("usr");
             const tempPassword = generateTemporaryPassword();
             const hashedPassword = await hashPassword(tempPassword);
             await db.query(`
@@ -5074,7 +5701,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
             if (existingUsernames.has(uname)) {
               uname = `sc_${cleanCode}_${Math.floor(1000 + Math.random() * 9000)}`;
             }
-            const userId = `usr-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+            const userId = generateUniqueId("usr");
             const tempPassword = generateTemporaryPassword();
             const hashedPassword = await hashPassword(tempPassword);
             await db.query(`
@@ -5178,7 +5805,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       const emailVerified = email && req.body.emailVerified === true ? 1 : 0;
       const emailVerifiedAt = emailVerified ? new Date().toISOString() : null;
 
-      const id = `usr-${Date.now()}`;
+      const id = generateUniqueId("usr");
       
       let rawPassword = sanitizeString(req.body.password, { fieldName: "کلمه عبور", maxLength: 100, required: false }) || "";
       let mustChange = 0;
@@ -5313,12 +5940,15 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         shippingCompanyId = null;
       }
 
+      if (req.body.isEnabled !== undefined && typeof req.body.isEnabled !== "boolean") {
+        return sendApiError(res, 400, "مقدار «وضعیت فعال بودن حساب» باید true یا false باشد.");
+      }
       let isEnabled = targetUser.isEnabled ? 1 : 0;
       if (req.body.isEnabled !== undefined) {
         if (targetRole === 'SYSTEM_ADMIN' && callerRole !== 'SYSTEM_ADMIN') {
           return sendApiError(res, 403, "مدیر بازرگانی مجاز به تغییر وضعیت حساب مدیر ارشد سیستم نمی‌باشد.");
         }
-        isEnabled = req.body.isEnabled ? 1 : 0;
+        isEnabled = req.body.isEnabled === true ? 1 : 0;
       }
 
       // Check unique constraint on username and phoneNumber if updated
@@ -5500,14 +6130,24 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
 
     const sanitized: any = {};
     if (rawBody.providerType !== undefined) sanitized.providerType = rawBody.providerType === "WEBHOOK_API" ? "WEBHOOK_API" : "SMTP";
-    if (rawBody.isEnabled !== undefined) sanitized.isEnabled = Boolean(rawBody.isEnabled);
+    const emailBooleanSettings: Array<{ key: string; label: string }> = [
+      { key: "isEnabled", label: "فعال بودن سرویس ایمیل" },
+      { key: "allowPasswordReset", label: "اجازه بازیابی رمز با ایمیل" },
+      { key: "allowNotifications", label: "اجازه ارسال اعلان‌های ایمیلی" },
+      { key: "smtpSecure", label: "اتصال امن SMTP" }
+    ];
+    for (const { key, label } of emailBooleanSettings) {
+      if (rawBody[key] !== undefined) {
+        if (typeof rawBody[key] !== "boolean") {
+          throw new EmailValidationError(`مقدار «${label}» باید true یا false باشد.`);
+        }
+        sanitized[key] = rawBody[key];
+      }
+    }
     if (rawBody.senderName !== undefined) sanitized.senderName = sanitizeString(rawBody.senderName, { maxLength: 120, allowEmpty: true });
     if (rawBody.senderEmail !== undefined) sanitized.senderEmail = sanitizeString(rawBody.senderEmail, { maxLength: 150, allowEmpty: false, fieldName: "ایمیل فرستنده" });
-    if (rawBody.allowPasswordReset !== undefined) sanitized.allowPasswordReset = Boolean(rawBody.allowPasswordReset);
-    if (rawBody.allowNotifications !== undefined) sanitized.allowNotifications = Boolean(rawBody.allowNotifications);
     if (rawBody.smtpHost !== undefined) sanitized.smtpHost = sanitizeString(rawBody.smtpHost, { maxLength: 255, allowEmpty: true });
     if (rawBody.smtpPort !== undefined) sanitized.smtpPort = Number(rawBody.smtpPort);
-    if (rawBody.smtpSecure !== undefined) sanitized.smtpSecure = Boolean(rawBody.smtpSecure);
     if (rawBody.smtpUser !== undefined) sanitized.smtpUser = sanitizeString(rawBody.smtpUser, { maxLength: 150, allowEmpty: true });
     if (typeof rawBody.smtpPassword === "string" && rawBody.smtpPassword.length > 0) sanitized.smtpPassword = rawBody.smtpPassword;
     if (rawBody.clearSmtpPassword === true) sanitized.clearSmtpPassword = true;
@@ -5866,7 +6506,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
   });
 
   // CLEAR ONLY USER ACTIVITY LOGS
-  app.post("/api/system/clear-activity-logs", authenticate, authorize("SYSTEM_ADMIN", "SALES_MANAGER"), async (req, res) => {
+  app.post("/api/system/clear-activity-logs", authenticate, authorize("SYSTEM_ADMIN"), async (req, res) => {
     try {
       const db = getDbPool();
       try {
@@ -6098,14 +6738,19 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         return sendApiError(res, 400, "داده‌های تنظیمات سیستم نامعتبر است.");
       }
       const safeSettings: any = {};
-      if (req.body.securityGateEnabled !== undefined) {
-        safeSettings.securityGateEnabled = Boolean(req.body.securityGateEnabled);
-      }
-      if (req.body.exportPalletMandatory !== undefined) {
-        safeSettings.exportPalletMandatory = Boolean(req.body.exportPalletMandatory);
-      }
-      if (req.body.warehouseDiscrepancyReferral !== undefined) {
-        safeSettings.warehouseDiscrepancyReferral = Boolean(req.body.warehouseDiscrepancyReferral);
+      // Reject non-boolean values instead of coercing them (e.g. Boolean("false") === true).
+      const booleanSettingFields: Array<{ key: string; label: string }> = [
+        { key: "securityGateEnabled", label: "وضعیت گیت حراست" },
+        { key: "exportPalletMandatory", label: "الزام پالت صادراتی" },
+        { key: "warehouseDiscrepancyReferral", label: "ارجاع مغایرت انبار" }
+      ];
+      for (const { key, label } of booleanSettingFields) {
+        if (req.body[key] !== undefined) {
+          if (typeof req.body[key] !== "boolean") {
+            return sendApiError(res, 400, `مقدار «${label}» باید true یا false باشد.`);
+          }
+          safeSettings[key] = req.body[key];
+        }
       }
       if (req.body.editSuspensionStrictness !== undefined) {
         const val = sanitizeString(req.body.editSuspensionStrictness, {

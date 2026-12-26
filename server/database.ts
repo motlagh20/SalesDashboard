@@ -518,6 +518,34 @@ function seedJsonIfEmpty() {
   }
 }
 
+/**
+ * Splits the inner text of a SQL VALUES (...) list into top-level tokens,
+ * keeping quoted literals intact and treating '?' as a bound parameter.
+ */
+function tokenizeSqlValuesList(inner: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let inQuote = false;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === "'") {
+      current += ch;
+      if (inQuote && inner[i + 1] === "'") {
+        current += inner[++i];
+        continue;
+      }
+      inQuote = !inQuote;
+    } else if (ch === "," && !inQuote) {
+      tokens.push(current.trim());
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim().length > 0) tokens.push(current.trim());
+  return tokens;
+}
+
 function executeQuery(sql: string, values: any[] = []): any {
   if (isProductionEnvironment()) {
     throw new DatabaseMaintenanceError("Mock query execution is strictly forbidden in production. Database is in maintenance mode.");
@@ -801,8 +829,12 @@ function executeQuery(sql: string, values: any[] = []): any {
       const targetAgentCode = values[values.length - 1];
       const usr = jsonData.app_users.find((u: any) => u.agentCode === targetAgentCode);
       if (usr) {
-        usr.fullName = values[0] || usr.fullName;
-        usr.phoneNumber = values[1] || usr.phoneNumber;
+        const setClause = cleanSql.split(/WHERE/i)[0];
+        let idx = 0;
+        if (/fullName\s*=\s*\?/i.test(setClause)) usr.fullName = values[idx++] || usr.fullName;
+        if (/phoneNumber\s*=\s*\?/i.test(setClause)) usr.phoneNumber = values[idx++] || usr.phoneNumber;
+        if (/agentCode\s*=\s*\?/i.test(setClause)) usr.agentCode = values[idx++] || usr.agentCode;
+        if (/isEnabled\s*=\s*\?/i.test(setClause)) usr.isEnabled = Number(values[idx++]);
         saveJsonData(jsonData);
       }
     } else if (/WHERE\s+shippingCompanyId\s+=\s+\?/i.test(cleanSql)) {
@@ -849,8 +881,22 @@ function executeQuery(sql: string, values: any[] = []): any {
   }
 
   if (/DELETE\s+FROM\s+app_users/i.test(cleanSql)) {
-    const id = values[0];
-    jsonData.app_users = jsonData.app_users.filter((u: any) => u.id !== id);
+    // Mirror the WHERE variants used by server routes: agentCode, shippingCompanyId, id, or unconditional.
+    if (/WHERE\s+agentCode\s*=\s*\?/i.test(cleanSql)) {
+      const agentCode = values[0];
+      jsonData.app_users = jsonData.app_users.filter((u: any) => u.agentCode !== agentCode);
+    } else if (/WHERE\s+shippingCompanyId\s*=\s*\?/i.test(cleanSql)) {
+      const shippingCompanyId = values[0];
+      jsonData.app_users = jsonData.app_users.filter((u: any) => u.shippingCompanyId !== shippingCompanyId);
+    } else if (/WHERE\s+id\s*=\s*\?/i.test(cleanSql)) {
+      const id = values[0];
+      jsonData.app_users = jsonData.app_users.filter((u: any) => u.id !== id);
+    } else if (!/WHERE\s+/i.test(cleanSql)) {
+      jsonData.app_users = [];
+    } else {
+      const id = values[0];
+      jsonData.app_users = jsonData.app_users.filter((u: any) => u.id !== id);
+    }
     saveJsonData(jsonData);
     return [{ affectedRows: 1 }];
   }
@@ -858,6 +904,30 @@ function executeQuery(sql: string, values: any[] = []): any {
   // 1. SELECT * FROM products
   if (/SELECT\s+\*\s+FROM\s+products/i.test(cleanSql)) {
     return [jsonData.products.map((p: any) => ({ ...p, isEnabled: p.isEnabled === 1 || p.isEnabled === true ? 1 : 0 })), []];
+  }
+
+  // 1b. Catalog validation queries for order writes (id / name / id IN), including pricePerUnit
+  if (/SELECT\s+id\s*,\s*name\s*,\s*pricePerUnit\s*,\s*isEnabled\s+FROM\s+products\b/i.test(cleanSql)) {
+    const catalogProducts = (jsonData.products || []).map((p: any) => ({
+      id: p.id,
+      name: p.name,
+      pricePerUnit: p.pricePerUnit,
+      isEnabled: p.isEnabled === 1 || p.isEnabled === true || Number(p.isEnabled) === 1 ? 1 : 0
+    }));
+    if (/WHERE\s+id\s+IN\s*\(\s*\?\s*\)/i.test(cleanSql)) {
+      const rawIds = values[0];
+      const idSet = new Set((Array.isArray(rawIds) ? rawIds : [rawIds]).map((v: any) => String(v ?? "").trim()));
+      return [catalogProducts.filter((p: any) => idSet.has(String(p.id ?? "").trim())), []];
+    }
+    if (/WHERE\s+id\s*=\s*\?/i.test(cleanSql)) {
+      const targetId = String(values[0] ?? "").trim();
+      return [catalogProducts.filter((p: any) => String(p.id ?? "").trim() === targetId), []];
+    }
+    if (/WHERE\s+name\s*=\s*\?/i.test(cleanSql)) {
+      const targetName = String(values[0] ?? "").trim();
+      return [catalogProducts.filter((p: any) => String(p.name ?? "").trim() === targetName), []];
+    }
+    return [catalogProducts, []];
   }
 
   // 2. SELECT * FROM agents
@@ -962,12 +1032,12 @@ function executeQuery(sql: string, values: any[] = []): any {
     return [list, []];
   }
 
-  // 6. SELECT COUNT(*) as count FROM <table>
-  const countMatch = cleanSql.match(/SELECT\s+COUNT\(\*\)\s+(?:as\s+count\s+)?FROM\s+([a-z0-9_]+)/i);
+  // 6. SELECT COUNT(*) [as alias] FROM <table> (supports aliases such as "count" or "c")
+  const countMatch = cleanSql.match(/SELECT\s+COUNT\(\*\)\s+(?:as\s+[a-z0-9_]+\s+)?FROM\s+([a-z0-9_]+)/i);
   if (countMatch) {
     const tableName = countMatch[1].toLowerCase();
     const tableData = (jsonData as any)[tableName] || [];
-    return [[{ count: tableData.length }], []];
+    return [[{ count: tableData.length, c: tableData.length }], []];
   }
 
   // 7. SELECT id FROM orders WHERE status = 'PENDING_APPROVAL'
@@ -1020,15 +1090,17 @@ function executeQuery(sql: string, values: any[] = []): any {
       prod.isEnabled = (prod.isEnabled === 1 || prod.isEnabled === true) ? 0 : 1;
       saveJsonData(jsonData);
     }
-    return [{ affectedRows: 1 }];
+    return [{ affectedRows: prod ? 1 : 0 }];
   }
 
   // 11. DELETE FROM products WHERE id = ?
   if (/DELETE\s+FROM\s+products\s+WHERE\s+id/i.test(cleanSql)) {
     const id = values[0];
+    const before = jsonData.products.length;
     jsonData.products = jsonData.products.filter((p: any) => p.id !== id);
-    saveJsonData(jsonData);
-    return [{ affectedRows: 1 }];
+    const removed = before - jsonData.products.length;
+    if (removed > 0) saveJsonData(jsonData);
+    return [{ affectedRows: removed }];
   }
 
   // 12. INSERT INTO agents
@@ -1081,15 +1153,17 @@ function executeQuery(sql: string, values: any[] = []): any {
       agent.isEnabled = (agent.isEnabled === 1 || agent.isEnabled === true) ? 0 : 1;
       saveJsonData(jsonData);
     }
-    return [{ affectedRows: 1 }];
+    return [{ affectedRows: agent ? 1 : 0 }];
   }
 
   // 14. DELETE FROM agents WHERE id = ?
   if (/DELETE\s+FROM\s+agents\s+WHERE\s+id/i.test(cleanSql)) {
     const id = values[0];
+    const before = jsonData.agents.length;
     jsonData.agents = jsonData.agents.filter((a: any) => a.id !== id);
-    saveJsonData(jsonData);
-    return [{ affectedRows: 1 }];
+    const removed = before - jsonData.agents.length;
+    if (removed > 0) saveJsonData(jsonData);
+    return [{ affectedRows: removed }];
   }
 
   // 15. INSERT INTO shipping_companies
@@ -1174,15 +1248,17 @@ function executeQuery(sql: string, values: any[] = []): any {
       company.isEnabled = (company.isEnabled === 1 || company.isEnabled === true) ? 0 : 1;
       saveJsonData(jsonData);
     }
-    return [{ affectedRows: 1 }];
+    return [{ affectedRows: company ? 1 : 0 }];
   }
 
   // 17. DELETE FROM shipping_companies WHERE id = ?
   if (/DELETE\s+FROM\s+shipping_companies\s+WHERE\s+id/i.test(cleanSql)) {
     const id = values[0];
+    const before = jsonData.shipping_companies.length;
     jsonData.shipping_companies = jsonData.shipping_companies.filter((s: any) => s.id !== id);
-    saveJsonData(jsonData);
-    return [{ affectedRows: 1 }];
+    const removed = before - jsonData.shipping_companies.length;
+    if (removed > 0) saveJsonData(jsonData);
+    return [{ affectedRows: removed }];
   }
 
   // 17b. PERMANENT DRIVERS CRUD IN FALLBACK SQL
@@ -1321,23 +1397,33 @@ function executeQuery(sql: string, values: any[] = []): any {
 
     if (colsMatch) {
       const colNames = colsMatch[1].split(',').map(c => c.trim().replace(/[`"']/g, ''));
+      // Tokenize the VALUES list so literal tokens (e.g. hardcoded priorityIndex 0)
+      // are not mistaken for bound parameters; only '?' consumes a value.
+      const valuesMatch = cleanSql.match(/\bVALUES\s*\(([\s\S]*)\)\s*;?\s*$/i);
+      const valTokens = valuesMatch ? tokenizeSqlValuesList(valuesMatch[1]) : [];
       let valIndex = 0;
-      colNames.forEach((col) => {
-        if (col === 'priorityIndex' && !cleanSql.includes('?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,')) {
-          // Check if priorityIndex was hardcoded like ", 0," in VALUES
-          // If so, it might not consume a placeholder
+      colNames.forEach((col, colIdx) => {
+        const token = valTokens[colIdx];
+        let val: any;
+        if (token === undefined || token === '?') {
+          if (valIndex >= values.length) return;
+          val = values[valIndex++];
+        } else if (/^'(?:[^']|'')*'$/.test(token)) {
+          val = token.slice(1, -1).replace(/''/g, "'");
+        } else if (/^NULL$/i.test(token)) {
+          val = null;
+        } else if (/^-?\d+(?:\.\d+)?$/.test(token)) {
+          val = Number(token);
+        } else {
+          // SQL expressions such as NOW() are not evaluated; keep the model default.
+          return;
         }
-        // Match against placeholder values
-        if (valIndex < values.length) {
-          const val = values[valIndex];
-          if (col === 'quantity' || col === 'priorityIndex') {
-            newOrder[col] = val !== null && val !== undefined ? Number(val) : 0;
-          } else if (col === 'isExportOrder' || col === 'hasPendingEdit') {
-            newOrder[col] = val ? 1 : 0;
-          } else {
-            newOrder[col] = val;
-          }
-          valIndex++;
+        if (col === 'quantity' || col === 'priorityIndex') {
+          newOrder[col] = val !== null && val !== undefined ? Number(val) : 0;
+        } else if (col === 'isExportOrder' || col === 'hasPendingEdit') {
+          newOrder[col] = val ? 1 : 0;
+        } else {
+          newOrder[col] = val;
         }
       });
     } else {

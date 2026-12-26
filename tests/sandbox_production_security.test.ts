@@ -6,9 +6,46 @@ import { hashPasswordSync } from "../server/password";
 import {
   setDbPoolForTesting,
   setDbHealthyForTesting,
-  resetDatabaseStateForTesting
+  resetDatabaseStateForTesting,
+  setRedisClientForTesting,
+  resetRedisStateForTesting
 } from "../server/database";
+import { getRedisVerifyRateKey, resetOtpRateLimitsForTesting } from "../server/otp";
 import { createExpressApp } from "../server";
+
+function createVerificationRedis() {
+  const failures = new Map<string, { members: Map<string, number>; expiresAt: number }>();
+  return {
+    async eval(script: string, numKeys: number, key: string, ...args: (number | string)[]) {
+      const check = args.length === 3 && script.includes("'ZRANGE'");
+      const record = args.length === 4 && script.includes("'ZADD'") && script.includes("'EXPIRE'");
+      if (numKeys !== 1 || !key.startsWith(getRedisVerifyRateKey("")) || (!check && !record)) {
+        throw new Error("Unexpected verification rate-limit script");
+      }
+
+      const [now, windowMs, maxAttempts] = args.slice(0, 3).map(Number);
+      if (!Number.isFinite(now) || !Number.isSafeInteger(windowMs) || windowMs <= 0 ||
+          !Number.isSafeInteger(maxAttempts) || maxAttempts <= 0) {
+        throw new Error("Invalid verification rate-limit arguments");
+      }
+
+      const bucket = failures.get(key) ?? { members: new Map<string, number>(), expiresAt: 0 };
+      if (bucket.expiresAt <= now) bucket.members.clear();
+      for (const [member, score] of bucket.members) {
+        if (score <= now - windowMs) bucket.members.delete(member);
+      }
+      if (record) {
+        bucket.members.set(String(args[3]), now);
+        bucket.expiresAt = now + Math.ceil(windowMs / 1000) * 1000;
+        failures.set(key, bucket);
+        return [bucket.members.size, bucket.members.size >= maxAttempts ? 1 : 0];
+      }
+      if (bucket.members.size < maxAttempts) return [1, 0];
+      const oldest = Math.min(...bucket.members.values());
+      return [0, Math.max(1, Math.ceil((oldest + windowMs - now) / 1000))];
+    }
+  };
+}
 
 describe("Production Sandbox Security Test Suite (Actual Application Routes)", () => {
   let server: http.Server;
@@ -103,6 +140,7 @@ describe("Production Sandbox Security Test Suite (Actual Application Routes)", (
     setDbPoolForTesting(mockDbPool);
     setAuthDbPoolOverrideForTesting(mockDbPool);
     setDbHealthyForTesting(true);
+    setRedisClientForTesting(createVerificationRedis());
 
     const app = await createExpressApp({ skipDatabaseBootstrap: true });
     server = http.createServer(app);
@@ -120,19 +158,22 @@ describe("Production Sandbox Security Test Suite (Actual Application Routes)", (
   });
 
   after(async () => {
+    if (server) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
     process.env.NODE_ENV = originalNodeEnv;
     process.env.APP_ENV = originalAppEnv;
     process.env.JWT_SECRET = originalJwtSecret;
 
     resetDatabaseStateForTesting();
     setAuthDbPoolOverrideForTesting(null);
-
-    if (server) {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
+    resetRedisStateForTesting();
+    resetOtpRateLimitsForTesting();
   });
 
   beforeEach(() => {
+    setRedisClientForTesting(createVerificationRedis());
+    resetOtpRateLimitsForTesting();
     process.env.NODE_ENV = "production";
     delete process.env.APP_ENV;
   });
@@ -282,5 +323,16 @@ describe("Production Sandbox Security Test Suite (Actual Application Routes)", (
     const data = await res.json();
     const errorMessage = data.message || data.error || "";
     assert.match(errorMessage, /نادرست/);
+  });
+
+  it("10. Production password login fails closed when Redis evaluation is unavailable", async () => {
+    // A null override would let getRedisClient attempt a real connection.
+    setRedisClientForTesting({});
+    const res = await fetch(`${baseUrl}/api/auth/login-password`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ loginKey: testUsers[0].username, password: strongAdminPassword })
+    });
+    assert.equal(res.status, 503);
   });
 });
