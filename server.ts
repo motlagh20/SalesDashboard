@@ -6998,10 +6998,21 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
 
 
   // Liveness Probe (/healthz): confirms Node.js process is alive and responsive.
-  // Must NOT fail merely because external dependencies (DB/Redis) are degraded.
+  // Must NOT fail merely because external dependencies (DB/Redis) are degraded, so
+  // the status code stays 200 either way. The body must not claim more than it can
+  // see: reporting "healthy" while the database is unreachable hides a broken
+  // deployment, which is exactly how this server looked healthy during the outage.
+  // See OPEN_ITEMS S-01, option ج.
   app.get("/healthz", (req, res) => {
+    let dbUp = false;
+    try {
+      dbUp = isDatabaseHealthy();
+    } catch {
+      dbUp = false;
+    }
     res.status(200).json({
-      status: "healthy",
+      status: dbUp ? "healthy" : "degraded",
+      checks: { database: dbUp ? "up" : "down" },
       uptime: Math.floor(process.uptime()),
       timestamp: new Date().toISOString()
     });
