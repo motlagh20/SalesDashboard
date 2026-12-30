@@ -20,3 +20,9 @@ data/email_settings.json
 *.dump
 backups/
 exports/
+
+# Local-only artifacts / sensitive rotated logs (do not commit)
+/AGENTS.md
+/chatgpt.md
+/chatgpttoday.docx
+server/db_errors.log.*
