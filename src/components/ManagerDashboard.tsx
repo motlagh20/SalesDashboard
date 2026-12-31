@@ -122,6 +122,7 @@ interface ManagerDashboardProps {
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
   askConfirm: (title: string, message: string, onConfirm: () => void) => void;
   readOnlyCommercial?: boolean;
+  allowAgentManagement?: boolean;
   currentUser?: AppUser;
   onCreateOrder?: (orderData: Partial<Order>) => Promise<string | null>;
 }
@@ -165,6 +166,7 @@ export default function ManagerDashboard({
   showToast,
   askConfirm,
   readOnlyCommercial = false,
+  allowAgentManagement = false,
   currentUser,
   onCreateOrder,
 }: ManagerDashboardProps) {
@@ -1234,6 +1236,7 @@ export default function ManagerDashboard({
         showToast={showToast}
         askConfirm={askConfirm}
         readOnlyCommercial={readOnlyCommercial}
+        allowAgentManagement={allowAgentManagement}
       />
     );
   }

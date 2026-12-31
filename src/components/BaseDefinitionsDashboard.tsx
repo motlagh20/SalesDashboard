@@ -64,6 +64,8 @@ export interface BaseDefinitionsDashboardProps {
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
   askConfirm: (title: string, message: string, onConfirm: () => void) => void;
   readOnlyCommercial?: boolean;
+  /** Allows SYSTEM_ADMIN (whose commercial sections are otherwise read-only) to manage agencies. */
+  allowAgentManagement?: boolean;
 }
 
 export function BaseDefinitionsDashboard({
@@ -89,8 +91,10 @@ export function BaseDefinitionsDashboard({
   showToast,
   askConfirm,
   readOnlyCommercial = false,
+  allowAgentManagement = false,
 }: BaseDefinitionsDashboardProps) {
   const [activeTab, setActiveTab] = useState<'AGENTS' | 'USERS' | 'PRODUCTS' | 'SHIPPING' | 'EMAIL_SETTINGS'>(initialSubTab);
+  const agentsReadOnly = readOnlyCommercial && !allowAgentManagement;
 
   useEffect(() => {
     fetchUsers();
@@ -539,6 +543,9 @@ export function BaseDefinitionsDashboard({
           if (res.ok) {
             showToast('کاربر با موفقیت حذف شد.', 'success');
             fetchUsers();
+          } else {
+            const resData = await res.json().catch(() => ({}));
+            showToast(resData.message || resData.error || 'خطا در حذف کاربر.', 'error');
           }
         } catch {
           showToast('خطا در حذف کاربر.', 'error');
@@ -1010,9 +1017,9 @@ export function BaseDefinitionsDashboard({
         {activeTab === 'AGENTS' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 text-right" id="agents-mgmt-panel">
             {/* List */}
-            <div className={`${readOnlyCommercial ? 'lg:col-span-12' : 'lg:col-span-7'} space-y-4`}>
+            <div className={`${agentsReadOnly ? 'lg:col-span-12' : 'lg:col-span-7'} space-y-4`}>
               <h4 className="font-bold text-slate-800 text-xs flex items-center justify-end gap-1 mb-2">
-                {readOnlyCommercial && <span className="text-[10px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full font-bold">فقط‌خواندنی</span>}
+                {agentsReadOnly && <span className="text-[10px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full font-bold">فقط‌خواندنی</span>}
                 <span>فهرست کلیه نمایندگان فعال و غیرفعال</span>
                 <Users className="w-4 h-4 text-slate-500" />
               </h4>
@@ -1070,7 +1077,7 @@ export function BaseDefinitionsDashboard({
                         <p className="text-[10px] text-slate-400 font-mono">📞 تماس: {agent.phoneNumber}</p>
                       </div>
 
-                      {!readOnlyCommercial && (
+                      {!agentsReadOnly && (
                         <div className="flex items-center justify-end gap-2 border-t sm:border-t-0 border-slate-100 pt-2 sm:pt-0">
                           <button
                             onClick={() => startEditingAgent(agent)}
@@ -1109,7 +1116,7 @@ export function BaseDefinitionsDashboard({
             </div>
 
             {/* Form */}
-            {!readOnlyCommercial && (
+            {!agentsReadOnly && (
             <div className="lg:col-span-5 bg-slate-50 border border-slate-200 p-5 rounded-2xl space-y-4">
               <div className="flex items-center justify-between border-b border-slate-200 pb-2">
                 <h4 className="font-bold text-slate-800 text-xs">

@@ -1573,7 +1573,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.post("/api/agents", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
+  app.post("/api/agents", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.body.id, "شناسه نمایندگی");
@@ -1661,7 +1661,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.patch("/api/agents/:id/toggle", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
+  app.patch("/api/agents/:id/toggle", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه نمایندگی");
@@ -1702,7 +1702,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
-  app.put("/api/agents/:id", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
+  app.put("/api/agents/:id", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
     try {
       const db = getDbPool();
       const safeId = validateId(req.params.id, "شناسه نمایندگی");
@@ -1774,12 +1774,16 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
 
       res.json({ success: true });
     } catch (err: any) {
+      if (err.code === "ER_DUP_ENTRY" || err.errno === 1062) {
+        const agCode = req.body?.agentCode || "";
+        return sendApiError(res, 409, `کد نمایندگی "${agCode}" قبلاً در سیستم ثبت شده است. لطفاً از یک کد نمایندگی متمایز و یکتا استفاده نمایید.`);
+      }
       console.error("Error in PUT /api/agents/:id:", err);
       return handleServerError(res, err, req.originalUrl || req.url);
     }
   });
 
-  app.delete("/api/agents/:id", authenticate, authorize("SALES_MANAGER"), async (req, res) => {
+  app.delete("/api/agents/:id", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), async (req, res) => {
     try {
       const id = validateId(req.params.id, "شناسه نمایندگی");
       const db = getDbPool();
@@ -5714,63 +5718,11 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     try {
       const db = getDbPool();
 
-      // Ensure any missing users for existing agents or shipping companies are synchronized
-      try {
-        const [agentRows] = await db.query("SELECT * FROM agents") as any[];
-        const [scRows] = await db.query("SELECT * FROM shipping_companies") as any[];
-        const [userRows] = await db.query("SELECT * FROM app_users") as any[];
-
-        const existingUserAgentCodes = new Set((userRows as any[]).filter((u: any) => u.agentCode).map((u: any) => u.agentCode));
-        const existingUserPhones = new Set((userRows as any[]).filter((u: any) => u.phoneNumber).map((u: any) => u.phoneNumber));
-        const existingUsernames = new Set((userRows as any[]).filter((u: any) => u.username).map((u: any) => u.username));
-        const existingUserSCIds = new Set((userRows as any[]).filter((u: any) => u.shippingCompanyId).map((u: any) => u.shippingCompanyId));
-
-        for (const ag of ((agentRows as any[]) || [])) {
-          if (!ag.agentCode) continue;
-          if (!existingUserAgentCodes.has(ag.agentCode) && !existingUserPhones.has(ag.phoneNumber)) {
-            const cleanCode = ag.agentCode.toLowerCase().replace(/[^a-z0-9]/g, '_');
-            let uname = `rep_${cleanCode}`;
-            if (existingUsernames.has(uname)) {
-              uname = `rep_${cleanCode}_${Math.floor(1000 + Math.random() * 9000)}`;
-            }
-            const userId = generateUniqueId("usr");
-            const tempPassword = generateTemporaryPassword();
-            const hashedPassword = await hashPassword(tempPassword);
-            await db.query(`
-              INSERT INTO app_users (id, username, fullName, phoneNumber, role, agentCode, shippingCompanyId, isEnabled, password, mustChangePassword)
-              VALUES (?, ?, ?, ?, 'REPRESENTATIVE', ?, NULL, 1, ?, 1)
-            `, [userId, uname, ag.fullName || ag.alias || `نمایندگی ${ag.agentCode}`, ag.phoneNumber || `0900000${ag.agentCode}`, ag.agentCode, hashedPassword]);
-            
-            existingUserAgentCodes.add(ag.agentCode);
-            if (ag.phoneNumber) existingUserPhones.add(ag.phoneNumber);
-            existingUsernames.add(uname);
-          }
-        }
-
-        for (const sc of ((scRows as any[]) || [])) {
-          if (!sc.id) continue;
-          if (!existingUserSCIds.has(sc.id) && (!sc.phoneNumber || !existingUserPhones.has(sc.phoneNumber))) {
-            const cleanCode = (sc.code || sc.id).toLowerCase().replace(/[^a-z0-9]/g, '_');
-            let uname = `sc_${cleanCode}`;
-            if (existingUsernames.has(uname)) {
-              uname = `sc_${cleanCode}_${Math.floor(1000 + Math.random() * 9000)}`;
-            }
-            const userId = generateUniqueId("usr");
-            const tempPassword = generateTemporaryPassword();
-            const hashedPassword = await hashPassword(tempPassword);
-            await db.query(`
-              INSERT INTO app_users (id, username, fullName, phoneNumber, role, agentCode, shippingCompanyId, isEnabled, password, mustChangePassword)
-              VALUES (?, ?, ?, ?, 'SHIPPING_COMPANY', NULL, ?, 1, ?, 1)
-            `, [userId, uname, sc.name || `باربری ${sc.code || sc.id}`, sc.phoneNumber || `0900000${sc.id}`, sc.id, hashedPassword]);
-
-            existingUserSCIds.add(sc.id);
-            if (sc.phoneNumber) existingUserPhones.add(sc.phoneNumber);
-            existingUsernames.add(uname);
-          }
-        }
-      } catch (syncErr) {
-        console.warn("User auto-sync warning:", syncErr);
-      }
+      // NOTE: This read endpoint intentionally does NOT auto-create accounts for agents or
+      // shipping companies that lack a linked app_user. Doing so resurrected accounts that an
+      // administrator had just deleted (a deleted representative user reappeared on the next
+      // users refresh). Linked accounts are created explicitly by POST /api/agents or
+      // POST /api/shipping-companies, and by the admin user-management form.
 
       const [rows] = await db.query("SELECT * FROM app_users");
       const activeList = getOnlineUsersList();

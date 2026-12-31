@@ -575,7 +575,7 @@ export default function SeniorAdminDashboard({
                 <span>مدیریت کاربران، دسترسی‌ها و تنظیمات ایمیل (مشاهدهٔ اطلاعات پایه تجاری)</span>
               </h3>
               <p className="text-xs text-slate-300 mt-1 leading-relaxed">
-                مدیریت حساب‌های کاربری، رمز عبور و تنظیمات سرویس ایمیل در اختیار ادمین ارشد است؛ بخش‌های تجاری (نمایندگی‌ها، محصولات و باربری‌ها) به‌صورت فقط‌خواندنی نمایش داده می‌شوند.
+                مدیریت حساب‌های کاربری، رمز عبور، تنظیمات سرویس ایمیل و مدیریت نمایندگی‌ها (افزودن، ویرایش کد نمایندگی، حذف) در اختیار ادمین ارشد است؛ محصولات و باربری‌ها به‌صورت فقط‌خواندنی نمایش داده می‌شوند.
               </p>
             </div>
             <span className="px-3 py-1 bg-emerald-500 text-slate-950 font-black text-xs rounded-lg shadow-sm whitespace-nowrap">
@@ -591,6 +591,7 @@ export default function SeniorAdminDashboard({
             permanentDrivers={permanentDrivers}
             initialTab="PARTNERS_MGMT"
             readOnlyCommercial={true}
+            allowAgentManagement={true}
             onApproveOrder={onApproveOrder || (() => {})}
             onRejectOrder={onRejectOrder || (() => {})}
             onDispatchToFactory={onDispatchToFactory || (() => {})}

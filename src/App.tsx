@@ -1226,7 +1226,8 @@ export default function App() {
         showToast('نمایندگی از سیستم با موفقیت حذف گردید.', 'info');
         await refreshAllData(true);
       } else {
-        showToast('خطا در حذف نمایندگی در سرور', 'error');
+        const errorMsg = await getErrorMessage(response, 'خطا در حذف نمایندگی در سرور');
+        showToast(`خطا در حذف نمایندگی: ${errorMsg}`, 'error');
         await refreshAllData(true);
       }
     } catch (err) {
