@@ -128,11 +128,13 @@ export default function SeniorAdminDashboard({
   const [isClearingTransactions, setIsClearingTransactions] = useState<boolean>(false);
   const [systemSettings, setSystemSettings] = useState<{
     securityGateEnabled: boolean;
+    warehouseBypassEnabled: boolean;
     exportPalletMandatory: boolean;
     editSuspensionStrictness: string;
     warehouseDiscrepancyReferral: boolean;
   }>({
     securityGateEnabled: true,
+    warehouseBypassEnabled: false,
     exportPalletMandatory: true,
     editSuspensionStrictness: 'STRICT_SUSPEND',
     warehouseDiscrepancyReferral: true
@@ -290,15 +292,14 @@ export default function SeniorAdminDashboard({
   const handleToggleSetting = async (key: string, value: any, successMsg?: string) => {
     setIsUpdatingSettings(true);
     try {
-      const updatedPayload = { ...systemSettings, [key]: value };
       const res = await fetch('/api/system-settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updatedPayload)
+        body: JSON.stringify({ [key]: value })
       });
       if (res.ok) {
         const data = await res.json();
-        setSystemSettings(data.settings || updatedPayload);
+        setSystemSettings(data.settings || { ...systemSettings, [key]: value });
         showToast(successMsg || 'تنظیمات فرآیند سیستم با موفقیت بروزرسانی شد.', 'success');
         fetchSystemLogsAndStats();
       } else {
@@ -559,8 +560,8 @@ export default function SeniorAdminDashboard({
         >
           <Sliders className="w-4 h-4 text-rose-400" />
           <span>تنظیمات ماژول‌ها و فرآیندهای زنجیره سفارش</span>
-          <span className={`px-2 py-0.5 text-[10px] rounded-full font-bold ${systemSettings.securityGateEnabled ? 'bg-emerald-500 text-slate-950' : 'bg-amber-400 text-slate-950'}`}>
-            {systemSettings.securityGateEnabled ? 'گیت حراست فعال' : 'حراست غیرفعال'}
+          <span className={`px-2 py-0.5 text-[10px] rounded-full font-bold ${systemSettings.warehouseBypassEnabled ? 'bg-amber-400 text-slate-950' : 'bg-emerald-500 text-slate-950'}`}>
+            {systemSettings.warehouseBypassEnabled ? 'دورزدن انبار فعال' : 'دورزدن انبار غیرفعال'}
           </span>
         </button>
       </div>
@@ -813,32 +814,32 @@ export default function SeniorAdminDashboard({
 
           {/* Module Settings Grid */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-            {/* Setting 1: Security Gate Module Toggle */}
+            {/* Setting 1: Explicit Warehouse Bypass / Direct Dispatch Toggle (SYSTEM_ADMIN only) */}
             <div className={`p-5 rounded-2xl border transition-all ${
-              systemSettings.securityGateEnabled 
-                ? 'bg-emerald-50/40 border-emerald-200' 
-                : 'bg-slate-50 border-slate-200'
+              systemSettings.warehouseBypassEnabled
+                ? 'bg-amber-50/50 border-amber-300'
+                : 'bg-emerald-50/40 border-emerald-200'
             }`}>
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-center gap-3">
                   <div className={`p-2.5 rounded-xl border ${
-                    systemSettings.securityGateEnabled 
-                      ? 'bg-emerald-100 text-emerald-700 border-emerald-300' 
-                      : 'bg-slate-200 text-slate-500 border-slate-300'
+                    systemSettings.warehouseBypassEnabled
+                      ? 'bg-amber-100 text-amber-700 border-amber-300'
+                      : 'bg-emerald-100 text-emerald-700 border-emerald-300'
                   }`}>
                     <Shield className="w-6 h-6" />
                   </div>
                   <div>
                     <h4 className="text-sm font-black text-slate-900 flex items-center gap-2">
-                      <span>ماژول گیت حراست و ترخیص درب خروج کارخانه</span>
+                      <span>اجازه دورزدن انبار و ترخیص مستقیم (گیت حراست)</span>
                       <span className={`px-2 py-0.5 text-[10px] font-black rounded-full ${
-                        systemSettings.securityGateEnabled ? 'bg-emerald-600 text-white' : 'bg-slate-300 text-slate-700'
+                        systemSettings.warehouseBypassEnabled ? 'bg-amber-600 text-white' : 'bg-emerald-600 text-white'
                       }`}>
-                        {systemSettings.securityGateEnabled ? 'فعال در چرخه' : 'غیرفعال / ترخیص مستقیم'}
+                        {systemSettings.warehouseBypassEnabled ? 'فعال — ترخیص مستقیم مجاز' : 'غیرفعال — مسیر انبار و حراست الزامی'}
                       </span>
                     </h4>
                     <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                      در صورت فعال بودن، پس از تکمیل بارگیری انبار، سفارش به گیت حراست هدایت شده و پروانه الکترونیکی خروج با دریافت بارنامه رسمی و برگ حواله انبار صادر می‌گردد.
+                      قابلیت تنظیماتی انحصاری مدیر ارشد سیستم: با فعال‌سازی، بارگیری انبار می‌تواند مستقیماً به ترخیص نهایی برود و گیت حراست از چرخه حذف شود؛ با غیرفعال‌سازی (پیش‌فرض)، عبور از انبار و گیت حراست الزامی است. تغییر این کلید بلافاصله روی سرور ذخیره و در تمام مسیرها اعمال می‌شود، بدون نیاز به تغییر کد.
                     </p>
                   </div>
                 </div>
@@ -847,13 +848,13 @@ export default function SeniorAdminDashboard({
                 <button
                   type="button"
                   disabled={isUpdatingSettings}
-                  onClick={() => handleToggleSetting('securityGateEnabled', !systemSettings.securityGateEnabled, `ماژول گیت حراست ${!systemSettings.securityGateEnabled ? 'فعال' : 'غیرفعال'} شد.`)}
+                  onClick={() => handleToggleSetting('warehouseBypassEnabled', !systemSettings.warehouseBypassEnabled, `اجازه دورزدن انبار ${!systemSettings.warehouseBypassEnabled ? 'فعال' : 'غیرفعال'} شد.`)}
                   className={`p-1.5 rounded-full transition-all cursor-pointer ${
-                    systemSettings.securityGateEnabled ? 'text-emerald-600 hover:text-emerald-700' : 'text-slate-400 hover:text-slate-600'
+                    systemSettings.warehouseBypassEnabled ? 'text-amber-600 hover:text-amber-700' : 'text-emerald-600 hover:text-emerald-700'
                   }`}
-                  title={systemSettings.securityGateEnabled ? 'کلیک جهت غیرفعال‌سازی' : 'کلیک جهت فعال‌سازی'}
+                  title={systemSettings.warehouseBypassEnabled ? 'کلیک جهت غیرفعال‌سازی دورزدن انبار' : 'کلیک جهت فعال‌سازی دورزدن انبار'}
                 >
-                  {systemSettings.securityGateEnabled ? (
+                  {systemSettings.warehouseBypassEnabled ? (
                     <ToggleRight className="w-10 h-10" />
                   ) : (
                     <ToggleLeft className="w-10 h-10" />
@@ -864,7 +865,7 @@ export default function SeniorAdminDashboard({
               <div className="mt-4 pt-3 border-t border-slate-200/80 flex items-center justify-between text-[11px] text-slate-600 font-medium">
                 <span>مسیر چرخه بعد از انبار:</span>
                 <span className="font-bold text-slate-800">
-                  {systemSettings.securityGateEnabled ? 'انبار محصول ⬅️ گیت حراست و بازرسی ⬅️ ترخیص نهایی' : 'انبار محصول ⬅️ ترخیص و خروج مستقیم'}
+                  {systemSettings.warehouseBypassEnabled ? 'انبار محصول ⬅️ ترخیص و خروج مستقیم (دورزدن گیت حراست)' : 'انبار محصول ⬅️ گیت حراست و بازرسی ⬅️ ترخیص نهایی'}
                 </span>
               </div>
             </div>

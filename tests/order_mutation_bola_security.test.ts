@@ -1951,6 +1951,129 @@ describe("Order Mutation Broken Object-Level Authorization (BOLA/IDOR) Security 
       assert.equal(ok.data.settings.exportPalletMandatory, true);
     });
   });
+  describe("Senior-admin warehouse bypass setting (SEC-011-004 configuration)", () => {
+    it("restricts warehouseBypassEnabled to SYSTEM_ADMIN, syncs securityGateEnabled and rejects non-booleans", async () => {
+      try {
+        const managerDenied = await apiRequest("/api/system-settings", {
+          method: "PATCH",
+          token: managerToken,
+          body: { warehouseBypassEnabled: true }
+        });
+        assert.equal(managerDenied.status, 403, "Only SYSTEM_ADMIN may enable warehouse bypass");
+
+        const managerGateDenied = await apiRequest("/api/system-settings", {
+          method: "PATCH",
+          token: managerToken,
+          body: { securityGateEnabled: false }
+        });
+        assert.equal(managerGateDenied.status, 403, "Disabling the security gate is equivalent to enabling bypass");
+
+        const badType = await apiRequest("/api/system-settings", {
+          method: "PATCH",
+          token: adminToken,
+          body: { warehouseBypassEnabled: "false" }
+        });
+        assert.equal(badType.status, 400, "Non-boolean bypass value must be rejected");
+
+        const offBefore = await apiRequest("/api/system-settings", { token: adminToken });
+        assert.equal(offBefore.status, 200);
+        assert.equal(offBefore.data.warehouseBypassEnabled, false);
+        assert.equal(offBefore.data.securityGateEnabled, true);
+
+        const enabled = await apiRequest("/api/system-settings", {
+          method: "PATCH",
+          token: adminToken,
+          body: { warehouseBypassEnabled: true }
+        });
+        assert.equal(enabled.status, 200);
+        assert.equal(enabled.data.settings.warehouseBypassEnabled, true);
+        assert.equal(enabled.data.settings.securityGateEnabled, false);
+
+        const disabled = await apiRequest("/api/system-settings", {
+          method: "PATCH",
+          token: adminToken,
+          body: { warehouseBypassEnabled: false }
+        });
+        assert.equal(disabled.status, 200);
+        assert.equal(disabled.data.settings.warehouseBypassEnabled, false);
+        assert.equal(disabled.data.settings.securityGateEnabled, true);
+      } finally {
+        await apiRequest("/api/system-settings", {
+          method: "PATCH",
+          token: adminToken,
+          body: { warehouseBypassEnabled: false }
+        });
+      }
+    });
+
+    it("gates direct /api/orders/:id/dispatch on the enabled bypass setting", async () => {
+      const createRes = await apiRequest("/api/orders", {
+        method: "POST",
+        token: rep1Token,
+        body: {
+          customerName: "خریدار آزمون دورزدن انبار",
+          phoneNumber: "09121110097",
+          destinationCity: "تهران",
+          exactAddress: "خیابان بایپاس، پلاک ۲",
+          productId: "prod-1",
+          productName: "سفال سقف طبرستان (طرح کلاسیک)",
+          quantity: 4,
+          unit: "متر مربع"
+        }
+      });
+      assert.equal(createRes.status, 201);
+      const bypassOrderId = createRes.data.id;
+
+      const approveRes = await apiRequest(`/api/orders/${bypassOrderId}/approve`, {
+        method: "PATCH", token: managerToken, body: {}
+      });
+      assert.equal(approveRes.status, 200);
+      const dispatchFactoryRes = await apiRequest(`/api/orders/${bypassOrderId}/dispatch-factory`, {
+        method: "PATCH", token: managerToken, body: {}
+      });
+      assert.equal(dispatchFactoryRes.status, 200);
+      const assignRes = await apiRequest(`/api/orders/${bypassOrderId}/assign-vehicle`, {
+        method: "PATCH",
+        token: transportToken,
+        body: {
+          vehicleType: "تریلی",
+          driverName: "راننده آزمون بایپاس",
+          driverPhone: "09121110096",
+          licensePlate: "۱۱ب۲۲۲ایران۷۳",
+          shippingAgency: "باربری آزمون"
+        }
+      });
+      assert.equal(assignRes.status, 200);
+      const loadRes = await apiRequest(`/api/orders/${bypassOrderId}/warehouse-load`, {
+        method: "PATCH",
+        token: warehouseToken,
+        body: { loadedPalletsCount: 2, actualQuantity: 4, packageQualityConfirmed: true, strappingConfirmed: true }
+      });
+      assert.equal(loadRes.status, 200);
+      assert.equal(loadRes.data.status, "WAREHOUSE_LOADED");
+
+      try {
+        const blocked = await apiRequest(`/api/orders/${bypassOrderId}/dispatch`, {
+          method: "PATCH", token: transportToken, body: {}
+        });
+        assert.equal(blocked.status, 403, "Direct dispatch must be blocked while bypass is disabled");
+
+        const enabled = await apiRequest("/api/system-settings", {
+          method: "PATCH", token: adminToken, body: { warehouseBypassEnabled: true }
+        });
+        assert.equal(enabled.status, 200);
+
+        const allowed = await apiRequest(`/api/orders/${bypassOrderId}/dispatch`, {
+          method: "PATCH", token: transportToken, body: {}
+        });
+        assert.equal(allowed.status, 200, "Direct dispatch must succeed once SYSTEM_ADMIN enables bypass");
+      } finally {
+        await apiRequest("/api/system-settings", {
+          method: "PATCH", token: adminToken, body: { warehouseBypassEnabled: false }
+        });
+      }
+    });
+  });
   describe("Email settings boolean validation", () => {
     it("rejects non-boolean email settings values instead of coercing them", async () => {
       for (const field of ["isEnabled", "allowPasswordReset", "allowNotifications", "smtpSecure"]) {

@@ -1028,6 +1028,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
   const SYSTEM_SETTINGS_FILE = path.join(process.cwd(), 'data', 'system_settings.json');
   let globalSystemSettings = {
     securityGateEnabled: true,
+    warehouseBypassEnabled: false,
     exportPalletMandatory: true,
     editSuspensionStrictness: "STRICT_SUSPEND",
     warehouseDiscrepancyReferral: true
@@ -1037,6 +1038,13 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     if (fs.existsSync(SYSTEM_SETTINGS_FILE)) {
       const data = JSON.parse(fs.readFileSync(SYSTEM_SETTINGS_FILE, 'utf-8'));
       globalSystemSettings = { ...globalSystemSettings, ...data };
+      // Keep the explicit senior-admin bypass switch and the security gate flag in sync.
+      // warehouseBypassEnabled is authoritative when present; otherwise derive from legacy securityGateEnabled.
+      if (typeof data.warehouseBypassEnabled === "boolean") {
+        globalSystemSettings.securityGateEnabled = !data.warehouseBypassEnabled;
+      } else if (typeof data.securityGateEnabled === "boolean") {
+        globalSystemSettings.warehouseBypassEnabled = !data.securityGateEnabled;
+      }
     }
   } catch (e) {
     console.error("Error reading system settings file:", e);
@@ -4422,10 +4430,13 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         }
 
         await connection.query("UPDATE orders SET status = ? WHERE id = ?", [status, safeId]);
+        const dispatchComment = getSystemSettings().warehouseBypassEnabled
+          ? 'ترخیص مستقیم با دورزدن انبار و گیت حراست، طبق تنظیم فعال‌شده توسط مدیر ارشد سیستم؛ محصول به سمت مقصد حرکت کرد.'
+          : 'محصول با موفقیت بارگیری شد و خودرو از درب حراست کارخانه ترخیص و به سمت مقصد حرکت کرد.';
         await connection.query(`
           INSERT INTO order_history (orderId, status, updatedAt, comment)
           VALUES (?, ?, ?, ?)
-        `, [safeId, status, updatedAt, 'محصول با موفقیت بارگیری شد و خودرو از درب حراست کارخانه ترخیص و به سمت مقصد حرکت کرد.']);
+        `, [safeId, status, updatedAt, dispatchComment]);
 
         await connection.commit();
         clearAllRouteCaches();
@@ -6780,20 +6791,35 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       if (!req.body || typeof req.body !== 'object') {
         return sendApiError(res, 400, "داده‌های تنظیمات سیستم نامعتبر است.");
       }
+      const isSeniorAdmin = req.user?.role === "SYSTEM_ADMIN";
       const safeSettings: any = {};
       // Reject non-boolean values instead of coercing them (e.g. Boolean("false") === true).
-      const booleanSettingFields: Array<{ key: string; label: string }> = [
+      const booleanSettingFields: Array<{ key: string; label: string; seniorAdminOnly?: boolean }> = [
+        { key: "warehouseBypassEnabled", label: "اجازه دورزدن انبار و ترخیص مستقیم", seniorAdminOnly: true },
         { key: "securityGateEnabled", label: "وضعیت گیت حراست" },
         { key: "exportPalletMandatory", label: "الزام پالت صادراتی" },
         { key: "warehouseDiscrepancyReferral", label: "ارجاع مغایرت انبار" }
       ];
-      for (const { key, label } of booleanSettingFields) {
+      for (const { key, label, seniorAdminOnly } of booleanSettingFields) {
         if (req.body[key] !== undefined) {
           if (typeof req.body[key] !== "boolean") {
             return sendApiError(res, 400, `مقدار «${label}» باید true یا false باشد.`);
           }
+          if (seniorAdminOnly && !isSeniorAdmin) {
+            return sendApiError(res, 403, `تنها مدیر ارشد سیستم (SYSTEM_ADMIN) مجاز به تغییر «${label}» است.`);
+          }
           safeSettings[key] = req.body[key];
         }
+      }
+      // Turning off the security gate is equivalent to enabling warehouse bypass.
+      if (req.body.securityGateEnabled === false && !isSeniorAdmin) {
+        return sendApiError(res, 403, "تنها مدیر ارشد سیستم (SYSTEM_ADMIN) مجاز به غیرفعال‌سازی گیت حراست و فعال‌سازی دورزدن انبار است.");
+      }
+      // Keep the explicit bypass switch and the security gate flag in sync.
+      if (safeSettings.warehouseBypassEnabled !== undefined) {
+        safeSettings.securityGateEnabled = !safeSettings.warehouseBypassEnabled;
+      } else if (safeSettings.securityGateEnabled !== undefined) {
+        safeSettings.warehouseBypassEnabled = !safeSettings.securityGateEnabled;
       }
       if (req.body.editSuspensionStrictness !== undefined) {
         const val = sanitizeString(req.body.editSuspensionStrictness, {
@@ -6809,7 +6835,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       recordActivity(
         req,
         "تغییر تنظیمات سیستم",
-        `تنظیمات سامانه بروزرسانی شد: گیت حراست = ${updated.securityGateEnabled ? 'فعال' : 'غیرفعال'}`,
+        `تنظیمات سامانه بروزرسانی شد: اجازه دورزدن انبار = ${updated.warehouseBypassEnabled ? 'فعال' : 'غیرفعال'}، گیت حراست = ${updated.securityGateEnabled ? 'فعال' : 'غیرفعال'}`,
         "SYSTEM"
       );
       res.json({ success: true, settings: updated });
