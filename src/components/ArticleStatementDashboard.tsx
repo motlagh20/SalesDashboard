@@ -34,8 +34,6 @@ interface StatementData {
   payments?: any[];
   payment_summary?: Record<string, any>;
   goods?: any[];
-  purchases?: any[];
-  purchase_summary?: Record<string, any>;
   ledger?: any[];
   ledger_rows_count?: number;
   note?: string;
@@ -71,7 +69,7 @@ export default function ArticleStatementDashboard({ currentUser, showToast, onBa
   const [loading, setLoading] = useState(false);
   const [pdfLoading, setPdfLoading] = useState(false);
   const [error, setError] = useState('');
-  const [section, setSection] = useState<'INVOICES' | 'PAYMENTS' | 'GOODS' | 'PURCHASES' | 'LEDGER'>('INVOICES');
+  const [section, setSection] = useState<'INVOICES' | 'PAYMENTS' | 'GOODS' | 'LEDGER'>('INVOICES');
 
   const queryString = useCallback(() => {
     const p = new URLSearchParams();
@@ -173,7 +171,6 @@ export default function ArticleStatementDashboard({ currentUser, showToast, onBa
   const invoices = Array.isArray(data?.invoices) ? data.invoices : [];
   const payments = Array.isArray(data?.payments) ? data.payments : [];
   const goods = Array.isArray(data?.goods) ? data.goods : [];
-  const purchases = Array.isArray(data?.purchases) ? data.purchases : [];
   const ledger = Array.isArray(data?.ledger) ? data.ledger : [];
 
   return (
@@ -318,7 +315,6 @@ export default function ArticleStatementDashboard({ currentUser, showToast, onBa
                 { key: 'INVOICES', label: `فاکتورها (${invoices.length})`, icon: Receipt },
                 { key: 'PAYMENTS', label: `پرداخت‌ها (${payments.length})`, icon: Wallet },
                 { key: 'GOODS', label: `کالاها (${goods.length})`, icon: Package },
-                { key: 'PURCHASES', label: `خریدها (${purchases.length})`, icon: Receipt },
                 { key: 'LEDGER', label: `سابقه حساب (${ledger.length})`, icon: BookOpen }
               ].map(t => {
                 const Icon = t.icon;
@@ -418,37 +414,6 @@ export default function ArticleStatementDashboard({ currentUser, showToast, onBa
                         <td className="p-2.5">{fmtNum(g.invoices)}</td>
                         <td className="p-2.5">{fmtNum(g.qty)}</td>
                         <td className="p-2.5 font-bold text-emerald-700">{fmtNum(g.amount)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-
-              {section === 'PURCHASES' && (
-                <table className="w-full text-xs">
-                  <thead className="bg-slate-100 text-slate-700">
-                    <tr>
-                      <th className="p-2.5 text-right">شماره سند</th>
-                      <th className="p-2.5 text-right">تاریخ</th>
-                      <th className="p-2.5 text-right">نوع</th>
-                      <th className="p-2.5 text-right">مجموع</th>
-                      <th className="p-2.5 text-right">مبلغ نهایی</th>
-                      <th className="p-2.5 text-right">پرداخت‌شده</th>
-                      <th className="p-2.5 text-right">توضیح</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {purchases.length === 0 ? (
-                      <tr><td colSpan={7} className="p-6 text-center text-slate-400">سند خریدی در این بازه یافت نشد.</td></tr>
-                    ) : purchases.map((p, i) => (
-                      <tr key={`${p.no}-${i}`} className="border-b border-slate-100 hover:bg-slate-50">
-                        <td className="p-2.5 font-mono font-bold text-slate-900">{p.no ?? '—'}</td>
-                        <td className="p-2.5">{fmtJalali(p.date)}</td>
-                        <td className="p-2.5">{fmtNum(p.type)}</td>
-                        <td className="p-2.5">{fmtNum(p.total)}</td>
-                        <td className="p-2.5 font-bold text-indigo-700">{fmtNum(p.final_total)}</td>
-                        <td className="p-2.5">{fmtNum(p.paid)}</td>
-                        <td className="p-2.5 text-slate-500 max-w-xs truncate">{p.descr || '—'}</td>
                       </tr>
                     ))}
                   </tbody>

@@ -126,7 +126,8 @@ describe("Article read-only statement proxy security", () => {
         invoices: [{ no: "1001", date: "14050101", total: 120000, final_total: 120000, tax: 0, paid: 20000, lines: 2, descr: "" }],
         payments: [],
         goods: [],
-        purchases: [],
+        purchases: [{ no: "BUY-9999", date: "14050102", type: 1, total: 999999, final_total: 999999, tax: 0, paid: 0, lines: 1, descr: "should not be exposed" }],
+        purchase_summary: { n: 1, total: 999999 },
         ledger: [],
         note: "Read-only snapshot from ARTICLE accounting data."
       }));
@@ -208,6 +209,9 @@ describe("Article read-only statement proxy security", () => {
     assert.ok(!upstreamRequests[before].url.includes("evil"));
     assert.ok(!JSON.stringify(r.data).includes(TEST_ARTICLE_TOKEN));
     assert.ok(!JSON.stringify(r.headers).includes(TEST_ARTICLE_TOKEN));
+    assert.equal("purchases" in r.data, false, "purchase section must be omitted (no accounting data)");
+    assert.equal("purchase_summary" in r.data, false);
+    assert.ok(!JSON.stringify(r.data).includes("BUY-9999"));
 
     const admin = await apiGet("/api/article/statement/AG-6055", tokens.admin);
     assert.equal(admin.status, 403, "inactive representative account must be rejected even for admin");

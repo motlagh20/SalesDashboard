@@ -6912,6 +6912,11 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     if (gate.status) return sendApiError(res, gate.status, gate.message || "دسترسی مجاز نیست.");
     const result = await fetchArticleApi(`/statement/${encodeURIComponent(gate.code!)}${buildArticleQuery(req.query)}`);
     if (result.error) return sendApiError(res, result.error.status, result.error.message);
+    // Accounting has no purchase data (fact_buy); hide purchase section completely.
+    if (result.data && typeof result.data === "object" && !Array.isArray(result.data)) {
+      delete result.data.purchases;
+      delete result.data.purchase_summary;
+    }
     recordActivity(req, "مشاهده صورتحساب آرتیکل", `کد طرف: ${gate.code}`, "ARTICLE");
     res.json(result.data);
   });
