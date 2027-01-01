@@ -339,23 +339,19 @@ export default function ArticleStatementDashboard({ currentUser, showToast, onBa
                       <th className="p-2.5 text-right">تاریخ</th>
                       <th className="p-2.5 text-right">مجموع</th>
                       <th className="p-2.5 text-right">مبلغ نهایی</th>
-                      <th className="p-2.5 text-right">مالیات</th>
-                      <th className="p-2.5 text-right">پرداخت‌شده</th>
                       <th className="p-2.5 text-right">تعداد اقلام</th>
                       <th className="p-2.5 text-right">توضیح</th>
                     </tr>
                   </thead>
                   <tbody>
                     {invoices.length === 0 ? (
-                      <tr><td colSpan={8} className="p-6 text-center text-slate-400">فاکتوری در این بازه یافت نشد.</td></tr>
+                      <tr><td colSpan={6} className="p-6 text-center text-slate-400">فاکتوری در این بازه یافت نشد.</td></tr>
                     ) : invoices.map((inv, i) => (
                       <tr key={`${inv.no}-${i}`} className="border-b border-slate-100 hover:bg-slate-50">
                         <td className="p-2.5 font-mono font-bold text-slate-900">{inv.no ?? '—'}</td>
                         <td className="p-2.5">{fmtJalali(inv.date)}</td>
                         <td className="p-2.5">{fmtNum(inv.total)}</td>
                         <td className="p-2.5 font-bold text-emerald-700">{fmtNum(inv.final_total)}</td>
-                        <td className="p-2.5">{fmtNum(inv.tax)}</td>
-                        <td className="p-2.5">{fmtNum(inv.paid)}</td>
                         <td className="p-2.5">{fmtNum(inv.lines)}</td>
                         <td className="p-2.5 text-slate-500 max-w-xs truncate">{inv.descr || '—'}</td>
                       </tr>
