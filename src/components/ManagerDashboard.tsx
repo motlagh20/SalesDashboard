@@ -1403,7 +1403,11 @@ export default function ManagerDashboard({
         </div>
 
         {activeTab === 'ARTICLE_STATEMENT' && currentUser ? (
-          <ArticleStatementDashboard currentUser={currentUser} showToast={showToast} />
+          <ArticleStatementDashboard
+            currentUser={currentUser}
+            showToast={showToast}
+            onBack={() => setActiveTab('PENDING_APPROVAL')}
+          />
         ) : (
           <>
         {/* Top Pending Edit Notification Banner (Only shown if pending edit requests exist) */}

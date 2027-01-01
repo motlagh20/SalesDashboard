@@ -1006,15 +1006,6 @@ function OrderWorkspace({
     }
   };
 
-  // Dedicated read-only «صورتحساب» tab (shown only when server-side feature gate allows it)
-  if (!managerEntry && activeTab === 'STATEMENT' && articleStatementAllowed && currentUser) {
-    return (
-      <div className="space-y-6 text-right dir-rtl font-sans" id="rep-dashboard">
-        <ArticleStatementDashboard currentUser={currentUser} showToast={showToast} />
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-6 text-right dir-rtl font-sans" id={managerEntry ? undefined : 'rep-dashboard'}>
       {!managerEntry && <>
@@ -1228,6 +1219,18 @@ function OrderWorkspace({
       </div>}
       </>}
 
+      {/* Dedicated read-only «صورتحساب» tab keeps the tab bar above so navigation back is always available */}
+      {!managerEntry && activeTab === 'STATEMENT' && articleStatementAllowed && currentUser ? (
+        <ArticleStatementDashboard
+          currentUser={currentUser}
+          showToast={showToast}
+          onBack={() => {
+            setIsCreateModalOpen(false);
+            setActiveTab('TRACKING');
+          }}
+        />
+      ) : (
+      <>
       {/* FULL-SCREEN / MOBILE-OPTIMIZED ORDER WIZARD MODAL */}
       {isCreateModalOpen && canCreate && (
         <div className="fixed inset-0 z-50 bg-slate-900/75 backdrop-blur-xs flex flex-col justify-end sm:justify-center items-center p-0 sm:p-4 animate-fadeIn" id="order-wizard-modal">
@@ -3347,6 +3350,8 @@ function OrderWorkspace({
           </div>
         );
       })()}
+      </>
+      )}
 
     </div>
   );

@@ -589,7 +589,11 @@ export default function SeniorAdminDashboard({
 
       {activeAdminTab === 'ARTICLE_STATEMENT' && currentUser && (
         <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200" id="senior-admin-statement-view">
-          <ArticleStatementDashboard currentUser={currentUser} showToast={showToast} />
+          <ArticleStatementDashboard
+            currentUser={currentUser}
+            showToast={showToast}
+            onBack={() => setActiveAdminTab('SYSTEM_MONITOR')}
+          />
         </div>
       )}
 
