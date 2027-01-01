@@ -188,17 +188,17 @@ export default function ArticleStatementDashboard({ currentUser, showToast, onBa
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
           {onBack && (
             <button type="button" onClick={onBack}
-              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-bold flex items-center gap-1.5 cursor-pointer">
-              <ArrowRight className="w-4 h-4" />
+              className="flex-1 sm:flex-none justify-center px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-bold flex items-center gap-1.5 cursor-pointer">
+              <ArrowRight className="w-4 h-4 shrink-0" />
               <span>بازگشت به داشبورد</span>
             </button>
           )}
           <button type="button" onClick={downloadPdf} disabled={pdfLoading || !code.trim()}
-            className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer">
-            <Download className="w-4 h-4" />
+            className="flex-1 sm:flex-none justify-center px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer">
+            <Download className="w-4 h-4 shrink-0" />
             <span>{pdfLoading ? 'در حال تهیه PDF...' : 'دریافت PDF'}</span>
           </button>
         </div>
@@ -206,8 +206,8 @@ export default function ArticleStatementDashboard({ currentUser, showToast, onBa
 
       {/* Filter Card */}
       <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
-          <div className="lg:col-span-1">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 items-end">
+          <div className="col-span-2 sm:col-span-1">
             <label className="block text-[11px] font-bold text-slate-600 mb-1">
               <Building2 className="w-3.5 h-3.5 inline ml-1" />
               کد نماینده {isRep && <span className="text-rose-500">(فقط خودتان)</span>}
@@ -253,7 +253,7 @@ export default function ArticleStatementDashboard({ currentUser, showToast, onBa
               <option value="landscape">افقی</option>
             </select>
           </div>
-          <div className="flex gap-2">
+          <div className="col-span-2 sm:col-span-1 flex gap-2">
             <button type="button" onClick={() => fetchStatement()} disabled={loading || !code.trim()}
               className="flex-1 px-4 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer">
               {loading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
@@ -300,7 +300,7 @@ export default function ArticleStatementDashboard({ currentUser, showToast, onBa
                 { label: 'تراز پایین دوره', value: summary.closing, color: 'text-indigo-700' },
                 { label: 'تعداد ردیف‌ها', value: summary.rows, color: 'text-slate-800' }
               ].map(item => (
-                <div key={item.label} className="bg-slate-50 rounded-xl border border-slate-200 p-3 text-center">
+                <div key={item.label} className="bg-slate-50 rounded-xl border border-slate-200 p-3 text-center last:col-span-2 sm:last:col-span-1">
                   <div className="text-[10px] font-bold text-slate-500">{item.label}</div>
                   <div className={`text-sm font-black mt-1 ${item.color}`}>{fmtNum(item.value)}</div>
                 </div>

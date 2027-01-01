@@ -1017,7 +1017,7 @@ function OrderWorkspace({
           <select
             value={selectedAgent}
             onChange={(e) => setSelectedAgent(e.target.value)}
-            className="bg-white border-2 border-emerald-400 rounded-xl py-1.5 px-3 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-sans cursor-pointer font-black shadow-xs"
+            className="w-full sm:w-auto max-w-full bg-white border-2 border-emerald-400 rounded-xl py-1.5 px-3 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-sans cursor-pointer font-black shadow-xs"
             id="agent-dropdown"
           >
             {agents.map((agent) => (
