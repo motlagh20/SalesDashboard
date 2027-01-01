@@ -46,6 +46,7 @@ export default function App() {
   const [activeRole, setActiveRole] = useState<UserRole | 'INFRASTRUCTURE'>('REPRESENTATIVE');
   const [currentUser, setCurrentUser] = useState<AppUser | null>(null);
   const [isIntroExpanded, setIsIntroExpanded] = useState<boolean>(false);
+  const [articleConfig, setArticleConfig] = useState<{ enabled: boolean; allowed: boolean; role: string; agentCode: string | null }>({ enabled: false, allowed: false, role: '', agentCode: null });
 
   // Environment detection: in production, sandbox mode is strictly disabled
   const isProduction = import.meta.env.PROD || (typeof window !== 'undefined' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1');
@@ -465,6 +466,30 @@ export default function App() {
       }
     }
   }, []);
+
+  // Read-only Article statement feature gate (server-side toggle + role scope)
+  useEffect(() => {
+    if (!currentUser) {
+      setArticleConfig({ enabled: false, allowed: false, role: '', agentCode: null });
+      return;
+    }
+    let cancelled = false;
+    const refreshArticleConfig = () => {
+      fetch('/api/article/config', { headers: { Authorization: `Bearer ${localStorage.getItem('tabarestan_token') || ''}` } })
+        .then(res => res.ok ? res.json() : null)
+        .then(cfg => {
+          if (cancelled || !cfg) return;
+          setArticleConfig(cfg);
+        })
+        .catch(() => {});
+    };
+    refreshArticleConfig();
+    window.addEventListener('focus', refreshArticleConfig);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', refreshArticleConfig);
+    };
+  }, [currentUser?.id, currentUser?.role, currentUser?.agentCode]);
 
   // Track initialized user session agent to prevent polling resets
   const initializedUserAgentRef = React.useRef<string | null>(null);
@@ -1892,12 +1917,14 @@ export default function App() {
                 currentUser={currentUser}
                 onOpenEditProfile={handleOpenEditProfile}
                 sandboxEnabled={sandboxEnabled}
+                articleStatementAllowed={articleConfig.allowed}
               />
             )}
 
             {activeRole === 'SALES_MANAGER' && (
               <ManagerDashboard
                 currentUser={currentUser}
+                articleStatementAllowed={articleConfig.allowed}
                 readOnlyCommercial={currentUser.role !== 'SALES_MANAGER'}
                 onCreateOrder={canCreateOrder && currentUser.role === 'SALES_MANAGER' ? handleCreateOrder : undefined}
                 orders={orders}
@@ -2028,6 +2055,7 @@ export default function App() {
                 onClearTransactions={handleClearTransactions}
                 sandboxEnabled={sandboxEnabled}
                 onToggleSandbox={handleToggleSandbox}
+                articleStatementAllowed={articleConfig.allowed}
               />
             )}
 

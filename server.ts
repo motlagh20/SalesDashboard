@@ -1031,7 +1031,8 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     warehouseBypassEnabled: false,
     exportPalletMandatory: true,
     editSuspensionStrictness: "STRICT_SUSPEND",
-    warehouseDiscrepancyReferral: true
+    warehouseDiscrepancyReferral: true,
+    articleStatementEnabled: false
   };
 
   try {
@@ -6733,6 +6734,180 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     }
   });
 
+  // ==========================================
+  // ARTICLE READ-ONLY STATEMENT PROXY (v1)
+  // Upstream: /opt/article-web/app/views/api.py (GET /api/v1/*)
+  // Token stays server-side in ARTICLE_API_TOKEN; never returned to the browser.
+  // ==========================================
+  const ARTICLE_API_BASE = (process.env.ARTICLE_API_BASE || "http://127.0.0.1:8000").replace(/\/+$/, "");
+
+  function getArticleToken(): string {
+    return (process.env.ARTICLE_API_TOKEN || "").trim();
+  }
+
+  function buildArticleQuery(q: any, forPdf = false): string {
+    const params = new URLSearchParams();
+    const from = typeof q?.from === "string" ? q.from.trim() : "";
+    const to = typeof q?.to === "string" ? q.to.trim() : "";
+    if (from && /^\d{4}[\/-]?\d{2}[\/-]?\d{2}$/.test(from)) params.set("from", from);
+    if (to && /^\d{4}[\/-]?\d{2}[\/-]?\d{2}$/.test(to)) params.set("to", to);
+    const rawLimit = Number(q?.limit);
+    if (Number.isFinite(rawLimit) && rawLimit > 0) {
+      params.set("limit", String(Math.min(Math.max(Math.floor(rawLimit), 1), forPdf ? 20000 : 2000)));
+    }
+    if (q?.order === "asc" || q?.order === "old") params.set("order", "asc");
+    if (q?.orient === "portrait" || q?.orient === "landscape") params.set("orient", q.orient);
+    if (typeof q?.year === "string" && /^\d{4}$/.test(q.year.trim())) params.set("year", q.year.trim());
+    if (typeof q?.db === "string" && /^article-\d{4}\.sqlite3$/.test(q.db.trim())) params.set("db", q.db.trim());
+    const s = params.toString();
+    return s ? `?${s}` : "";
+  }
+
+  async function fetchArticleApi(relativePath: string, forPdf = false): Promise<any> {
+    const token = getArticleToken();
+    if (!token) {
+      return { error: { status: 503, message: "توکن دسترسی به سامانه آرتیکل تنظیم نشده است." } };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), forPdf ? 30000 : 20000);
+    try {
+      const upstream = await fetch(`${ARTICLE_API_BASE}/api/v1${relativePath}`, {
+        method: "GET",
+        headers: {
+          "Authorization": `Bearer ${token}`,
+          "Accept": forPdf ? "application/pdf" : "application/json"
+        },
+        signal: controller.signal
+      });
+      if (upstream.status === 404) {
+        return { error: { status: 404, message: "طرف مورد نظر در اسنپ‌شات حسابداری آرتیکل یافت نشد." } };
+      }
+      if (upstream.status === 401 || upstream.status === 503) {
+        return { error: { status: 502, message: "احراز هویت سامانه آرتیکل ناموفق بود یا توکن فعال نیست." } };
+      }
+      if (!upstream.ok) {
+        return { error: { status: 502, message: "سامانه آرتیکل در حال حاضر پاسخ معتبری ارسال نکرد." } };
+      }
+      if (forPdf) {
+        return { data: Buffer.from(await upstream.arrayBuffer()) };
+      }
+      return { data: await upstream.json() };
+    } catch (_err: any) {
+      return { error: { status: 504, message: "اتصال به سامانه آرتیکل با تأخیر یا خطا مواجه شد." } };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function checkArticleFeatureEnabled(req: express.Request): { status?: number; message?: string } {
+    if (!getSystemSettings().articleStatementEnabled) {
+      return { status: 403, message: "نمایش صورتحساب آرتیکل در تنظیمات مدیر ارشد سیستم غیرفعال است." };
+    }
+    const role = req.user?.role;
+    if (role !== "SYSTEM_ADMIN" && role !== "SALES_MANAGER" && role !== "REPRESENTATIVE") {
+      return { status: 403, message: "دسترسی به صورتحساب برای این نقش مجاز نیست." };
+    }
+    return {};
+  }
+
+  async function resolveAuthorizedArticleCode(req: express.Request, requestedCode: any): Promise<{ code?: string; status?: number; message?: string }> {
+    const baseGate = checkArticleFeatureEnabled(req);
+    if (baseGate.status) return baseGate;
+    const role = req.user?.role;
+    const ownCode = req.user?.agentCode ? String(req.user.agentCode).trim() : "";
+    let code = role === "REPRESENTATIVE" ? ownCode : (typeof requestedCode === "string" ? requestedCode.trim() : "");
+    if (role === "REPRESENTATIVE" && requestedCode && requestedCode !== ownCode) {
+      return { status: 403, message: "نماینده فقط مجاز به مشاهده صورتحساب مربوط به کد خود است." };
+    }
+    if (!code || !/^[A-Za-z0-9_-]{1,50}$/.test(code)) {
+      return { status: 400, message: "کد نماینده معتبر نیست." };
+    }
+    if (role === "REPRESENTATIVE" && !ownCode) {
+      return { status: 403, message: "کد نماینده برای حساب کاربری شما ثبت نشده است." };
+    }
+    try {
+      const db = getDbPool();
+      const [rows] = await db.query(
+        `SELECT a.agentCode, a.isEnabled AS agentEnabled, u.role AS userRole, u.isEnabled AS userEnabled
+         FROM agents a
+         LEFT JOIN app_users u ON u.agentCode = a.agentCode AND u.role = 'REPRESENTATIVE'
+         WHERE a.agentCode = ?`,
+        [code]
+      ) as any[];
+      const eligible = Array.isArray(rows) && rows.some(r =>
+        (r.agentEnabled === true || Number(r.agentEnabled) === 1) &&
+        r.userRole === "REPRESENTATIVE" &&
+        (r.userEnabled === true || Number(r.userEnabled) === 1)
+      );
+      if (!eligible) {
+        return { status: 403, message: "برای نمایش صورتحساب، نماینده باید در داشبورد دارای حساب کاربری فعال و نمایندگی فعال باشد." };
+      }
+      return { code };
+    } catch (err: any) {
+      console.error("Error checking article statement eligibility:", err?.message || err);
+      return { status: 500, message: "خطا در بررسی مجوز نمایش صورتحساب." };
+    }
+  }
+
+  app.get("/api/article/config", authenticate, (req, res) => {
+    const role = req.user?.role || "";
+    const allowed = getSystemSettings().articleStatementEnabled &&
+      (role === "SYSTEM_ADMIN" || role === "SALES_MANAGER" || role === "REPRESENTATIVE");
+    res.json({
+      enabled: Boolean(getSystemSettings().articleStatementEnabled),
+      allowed: Boolean(allowed),
+      role,
+      agentCode: role === "REPRESENTATIVE" ? (req.user?.agentCode || null) : null
+    });
+  });
+
+  app.get("/api/article/agents", authenticate, authorize("SYSTEM_ADMIN", "SALES_MANAGER", "REPRESENTATIVE"), async (req, res) => {
+    const gate = checkArticleFeatureEnabled(req);
+    if (gate.status) return sendApiError(res, gate.status, gate.message || "دسترسی مجاز نیست.");
+    try {
+      const db = getDbPool();
+      const [rows] = await db.query(
+        `SELECT a.agentCode, a.fullName, a.alias, a.isEnabled AS agentEnabled,
+                u.role AS userRole, u.isEnabled AS userEnabled
+         FROM agents a
+         INNER JOIN app_users u ON u.agentCode = a.agentCode AND u.role = 'REPRESENTATIVE'
+         ORDER BY a.agentCode`
+      ) as any[];
+      const active = (Array.isArray(rows) ? rows : []).filter(r =>
+        (r.agentEnabled === true || Number(r.agentEnabled) === 1) &&
+        (r.userEnabled === true || Number(r.userEnabled) === 1)
+      ).map(r => ({ agentCode: String(r.agentCode), fullName: r.fullName, alias: r.alias }));
+      const items = req.user?.role === "REPRESENTATIVE"
+        ? active.filter(r => r.agentCode === req.user?.agentCode)
+        : active;
+      res.json({ ok: true, items, count: items.length });
+    } catch (err: any) {
+      return handleServerError(res, err, req.originalUrl || req.url);
+    }
+  });
+
+  app.get("/api/article/statement/:code", authenticate, authorize("SYSTEM_ADMIN", "SALES_MANAGER", "REPRESENTATIVE"), async (req, res) => {
+    const gate = await resolveAuthorizedArticleCode(req, req.params.code);
+    if (gate.status) return sendApiError(res, gate.status, gate.message || "دسترسی مجاز نیست.");
+    const result = await fetchArticleApi(`/statement/${encodeURIComponent(gate.code!)}${buildArticleQuery(req.query)}`);
+    if (result.error) return sendApiError(res, result.error.status, result.error.message);
+    recordActivity(req, "مشاهده صورتحساب آرتیکل", `کد طرف: ${gate.code}`, "ARTICLE");
+    res.json(result.data);
+  });
+
+  app.get("/api/article/statement/:code/pdf", authenticate, authorize("SYSTEM_ADMIN", "SALES_MANAGER", "REPRESENTATIVE"), async (req, res) => {
+    const gate = await resolveAuthorizedArticleCode(req, req.params.code);
+    if (gate.status) return sendApiError(res, gate.status, gate.message || "دسترسی مجاز نیست.");
+    const result = await fetchArticleApi(`/statement/${encodeURIComponent(gate.code!)}/pdf${buildArticleQuery(req.query, true)}`, true);
+    if (result.error) return sendApiError(res, result.error.status, result.error.message);
+    const safeCode = gate.code!.replace(/[^A-Za-z0-9_-]/g, "") || "statement";
+    recordActivity(req, "دریافت PDF صورتحساب آرتیکل", `کد طرف: ${gate.code}`, "ARTICLE");
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="statement-${safeCode}.pdf"`);
+    res.setHeader("Cache-Control", "no-store");
+    res.send(result.data);
+  });
+
   // SYSTEM SETTINGS ENDPOINTS (Admin / Sales Manager only)
   app.get("/api/system-settings", authenticate, authorize("SALES_MANAGER", "SYSTEM_ADMIN"), (req, res) => {
     res.json(getSystemSettings());
@@ -6748,6 +6923,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       // Reject non-boolean values instead of coercing them (e.g. Boolean("false") === true).
       const booleanSettingFields: Array<{ key: string; label: string; seniorAdminOnly?: boolean }> = [
         { key: "warehouseBypassEnabled", label: "اجازه دورزدن انبار و ترخیص مستقیم", seniorAdminOnly: true },
+        { key: "articleStatementEnabled", label: "نمایش صورتحساب از سامانه آرتیکل", seniorAdminOnly: true },
         { key: "securityGateEnabled", label: "وضعیت گیت حراست" },
         { key: "exportPalletMandatory", label: "الزام پالت صادراتی" },
         { key: "warehouseDiscrepancyReferral", label: "ارجاع مغایرت انبار" }
@@ -6787,7 +6963,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       recordActivity(
         req,
         "تغییر تنظیمات سیستم",
-        `تنظیمات سامانه بروزرسانی شد: اجازه دورزدن انبار = ${updated.warehouseBypassEnabled ? 'فعال' : 'غیرفعال'}، گیت حراست = ${updated.securityGateEnabled ? 'فعال' : 'غیرفعال'}`,
+        `تنظیمات سامانه بروزرسانی شد: اجازه دورزدن انبار = ${updated.warehouseBypassEnabled ? 'فعال' : 'غیرفعال'}، گیت حراست = ${updated.securityGateEnabled ? 'فعال' : 'غیرفعال'}، نمایش صورتحساب آرتیکل = ${updated.articleStatementEnabled ? 'فعال' : 'غیرفعال'}`,
         "SYSTEM"
       );
       res.json({ success: true, settings: updated });

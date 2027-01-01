@@ -7,6 +7,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Order, Product, OrderStatus, Agent, AppUser } from '../types';
 import { IRAN_PROVINCES, getCitiesForProvince, formatTerritoriesSummary, EXPORT_COUNTRIES, getBordersForCountry, normalizeProvinceName } from '../data/iranLocations';
 import { TerritoryBadgeList } from './TerritoryBadgeList';
+import ArticleStatementDashboard from './ArticleStatementDashboard';
 import { toEnglishDigits } from '../utils/numberUtils';
 import { serializeItemsJson, parseAndHydrateItemsJson } from '../utils/itemsJsonHelper';
 import { reverseGeocode, extractCoordsFromUrl, checkCityInTerritory } from '../utils/reverseGeocode';
@@ -83,6 +84,7 @@ interface RepresentativeDashboardProps {
   currentUser?: AppUser | null;
   onOpenEditProfile?: (targetAgentId?: string, targetShippingId?: string) => void;
   sandboxEnabled?: boolean;
+  articleStatementAllowed?: boolean;
 }
 
 type OrderFormProps = Pick<RepresentativeDashboardProps, 'products' | 'agents' | 'showToast'>;
@@ -119,6 +121,7 @@ function OrderWorkspace({
   currentUser,
   onOpenEditProfile,
   sandboxEnabled = false,
+  articleStatementAllowed = false,
   onManagerClose,
 }: OrderFormProps & Partial<RepresentativeDashboardProps> & { onManagerClose?: ManagerOrderProps['onClose'] }) {
   const managerEntry = !!onManagerClose && currentUser?.role === 'SALES_MANAGER';
@@ -130,8 +133,8 @@ function OrderWorkspace({
   const canCreate = !!onCreateOrder && (managerEntry ||
     (currentUser?.role === 'REPRESENTATIVE' && !!currentAgentObj?.isEnabled));
 
-  // Dashboard Tabs State ('CREATE' for new order wizard, 'TRACKING' for list)
-  const [activeTab, setActiveTab] = useState<'CREATE' | 'TRACKING'>('TRACKING');
+  // Dashboard Tabs State ('CREATE' for new order wizard, 'TRACKING' for list, 'STATEMENT' for read-only Article statement)
+  const [activeTab, setActiveTab] = useState<'CREATE' | 'TRACKING' | 'STATEMENT'>('TRACKING');
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(managerEntry);
   const closeWizard = () => {
     if (onManagerClose) onManagerClose();
@@ -1003,6 +1006,15 @@ function OrderWorkspace({
     }
   };
 
+  // Dedicated read-only «صورتحساب» tab (shown only when server-side feature gate allows it)
+  if (!managerEntry && activeTab === 'STATEMENT' && articleStatementAllowed && currentUser) {
+    return (
+      <div className="space-y-6 text-right dir-rtl font-sans" id="rep-dashboard">
+        <ArticleStatementDashboard currentUser={currentUser} showToast={showToast} />
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6 text-right dir-rtl font-sans" id={managerEntry ? undefined : 'rep-dashboard'}>
       {!managerEntry && <>
@@ -1031,6 +1043,7 @@ function OrderWorkspace({
         <button
           type="button"
           onClick={() => {
+            setActiveTab('CREATE');
             setFormStep(1);
             setIsCreateModalOpen(true);
           }}
@@ -1048,7 +1061,10 @@ function OrderWorkspace({
 
         <button
           type="button"
-          onClick={() => setActiveTab('TRACKING')}
+          onClick={() => {
+            setIsCreateModalOpen(false);
+            setActiveTab('TRACKING');
+          }}
           className={`flex-1 py-3 px-4 rounded-xl text-xs sm:text-sm flex items-center justify-center gap-2 transition-all cursor-pointer ${
             activeTab === 'TRACKING' && !isCreateModalOpen
               ? 'bg-white text-emerald-950 shadow-md border-2 border-emerald-700 font-black'
@@ -1064,6 +1080,25 @@ function OrderWorkspace({
             {agentOrders.length}
           </span>
         </button>
+
+        {articleStatementAllowed && (
+          <button
+            type="button"
+            onClick={() => {
+              setIsCreateModalOpen(false);
+              setActiveTab('STATEMENT');
+            }}
+            className={`flex-1 py-3 px-4 rounded-xl text-xs sm:text-sm flex items-center justify-center gap-2 transition-all cursor-pointer ${
+              activeTab === 'STATEMENT'
+                ? 'bg-white text-sky-950 shadow-md border-2 border-sky-700 font-black'
+                : 'bg-white text-slate-800 hover:text-slate-950 hover:bg-slate-50 border-2 border-slate-300 font-black'
+            }`}
+            id="rep-tab-statement"
+          >
+            <FileText className="w-5 h-5 text-sky-700 stroke-[2.5]" />
+            <span className="font-black text-sm">صورتحساب</span>
+          </button>
+        )}
       </div>
 
       {/* 3. Order KPI Stats Overview Bar */}

@@ -11,6 +11,7 @@ import PermanentDriversManager from './PermanentDriversManager';
 import CommercialAnalyticsDashboard from './CommercialAnalyticsDashboard';
 import { ManagerOrderWizard } from './RepresentativeDashboard';
 import { BaseDefinitionsDashboard } from './BaseDefinitionsDashboard';
+import ArticleStatementDashboard from './ArticleStatementDashboard';
 import { TerritorySelector } from './TerritorySelector';
 import { TerritoryBadgeList } from './TerritoryBadgeList';
 import { IRAN_PROVINCES, getCitiesForProvince, formatTerritoriesSummary, parseTerritoriesFromArea, normalizeProvinceName } from '../data/iranLocations';
@@ -123,11 +124,12 @@ interface ManagerDashboardProps {
   askConfirm: (title: string, message: string, onConfirm: () => void) => void;
   readOnlyCommercial?: boolean;
   allowAgentManagement?: boolean;
+  articleStatementAllowed?: boolean;
   currentUser?: AppUser;
   onCreateOrder?: (orderData: Partial<Order>) => Promise<string | null>;
 }
 
-type PanelTab = 'COMMERCIAL_ANALYTICS' | 'APPROVED_PRIORITIES' | 'PENDING_APPROVAL' | 'AGENTS_MGMT' | 'PRODUCTS_MGMT' | 'SHIPPING_MGMT' | 'ARCHIVAL_ORDERS' | 'USERS_MGMT' | 'PARTNERS_MGMT';
+type PanelTab = 'COMMERCIAL_ANALYTICS' | 'APPROVED_PRIORITIES' | 'PENDING_APPROVAL' | 'AGENTS_MGMT' | 'PRODUCTS_MGMT' | 'SHIPPING_MGMT' | 'ARCHIVAL_ORDERS' | 'USERS_MGMT' | 'PARTNERS_MGMT' | 'ARTICLE_STATEMENT';
 
 export default function ManagerDashboard({
   orders,
@@ -167,6 +169,7 @@ export default function ManagerDashboard({
   askConfirm,
   readOnlyCommercial = false,
   allowAgentManagement = false,
+  articleStatementAllowed = false,
   currentUser,
   onCreateOrder,
 }: ManagerDashboardProps) {
@@ -1359,6 +1362,23 @@ export default function ManagerDashboard({
               <BarChart3 className="w-4 h-4" />
               <span>۴. آمار و تحلیل بازرگانی</span>
             </button>
+
+            {/* Tab 5: Read-only Article Statement */}
+            {articleStatementAllowed && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('ARTICLE_STATEMENT')}
+                className={`px-3.5 py-2 rounded-xl font-bold text-xs transition-all cursor-pointer flex items-center gap-2 shrink-0 ${
+                  activeTab === 'ARTICLE_STATEMENT'
+                    ? 'bg-sky-600 text-white shadow-xs font-black'
+                    : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200/80'
+                }`}
+                id="tab-article-statement"
+              >
+                <FileText className="w-4 h-4" />
+                <span>صورتحساب</span>
+              </button>
+            )}
           </div>
 
           {/* Right/End: Quick Action to Base Definitions */}
@@ -1382,6 +1402,10 @@ export default function ManagerDashboard({
           </div>
         </div>
 
+        {activeTab === 'ARTICLE_STATEMENT' && currentUser ? (
+          <ArticleStatementDashboard currentUser={currentUser} showToast={showToast} />
+        ) : (
+          <>
         {/* Top Pending Edit Notification Banner (Only shown if pending edit requests exist) */}
         {orders.some(o => o.hasPendingEdit) && (
           <div className="bg-amber-50 border border-amber-300 rounded-xl p-3 shadow-2xs flex items-center justify-between flex-wrap gap-2">
@@ -4193,6 +4217,8 @@ export default function ManagerDashboard({
               </div>
             )}
           </div>
+        )}
+          </>
         )}
 
       </div>
