@@ -1030,7 +1030,7 @@ function OrderWorkspace({
       )}
 
       {/* 2. Main Dashboard Action Buttons / Tabs */}
-      <div className="bg-slate-200 p-2 rounded-2xl border-2 border-slate-300 shadow-sm flex items-center justify-between gap-2.5" id="rep-tabs-container">
+      <div className="bg-slate-200 p-2 rounded-2xl border-2 border-slate-300 shadow-sm flex flex-wrap items-stretch justify-between gap-2" id="rep-tabs-container">
         <button
           type="button"
           onClick={() => {
@@ -1038,7 +1038,7 @@ function OrderWorkspace({
             setFormStep(1);
             setIsCreateModalOpen(true);
           }}
-          className={`flex-1 py-3 px-4 rounded-xl text-xs sm:text-sm flex items-center justify-center gap-2 transition-all cursor-pointer ${
+          className={`flex-1 min-w-[130px] sm:min-w-0 py-3 px-2 sm:px-4 rounded-xl text-xs sm:text-sm flex items-center justify-center gap-1.5 sm:gap-2 transition-all cursor-pointer ${
             isCreateModalOpen
               ? 'bg-emerald-700 text-white shadow-md border-2 border-emerald-800 font-black'
               : 'bg-emerald-700 hover:bg-emerald-800 text-white border-2 border-emerald-800 font-black shadow-sm'
@@ -1046,8 +1046,8 @@ function OrderWorkspace({
           disabled={!canCreate}
           id="rep-tab-create"
         >
-          <PlusCircle className="w-5 h-5 text-white stroke-[2.5]" />
-          <span className="font-black text-sm">ثبت سفارش جدید</span>
+          <PlusCircle className="w-4 h-4 sm:w-5 sm:h-5 text-white stroke-[2.5] shrink-0" />
+          <span className="font-black text-[11px] sm:text-sm truncate">ثبت سفارش جدید</span>
         </button>
 
         <button
@@ -1056,16 +1056,16 @@ function OrderWorkspace({
             setIsCreateModalOpen(false);
             setActiveTab('TRACKING');
           }}
-          className={`flex-1 py-3 px-4 rounded-xl text-xs sm:text-sm flex items-center justify-center gap-2 transition-all cursor-pointer ${
+          className={`flex-1 min-w-[130px] sm:min-w-0 py-3 px-2 sm:px-4 rounded-xl text-xs sm:text-sm flex items-center justify-center gap-1.5 sm:gap-2 transition-all cursor-pointer ${
             activeTab === 'TRACKING' && !isCreateModalOpen
               ? 'bg-white text-emerald-950 shadow-md border-2 border-emerald-700 font-black'
               : 'bg-white text-slate-800 hover:text-slate-950 hover:bg-slate-50 border-2 border-slate-300 font-black'
           }`}
           id="rep-tab-tracking"
         >
-          <ShoppingBag className="w-5 h-5 text-emerald-700 stroke-[2.5]" />
-          <span className="font-black text-sm">پیگیری سفارشات</span>
-          <span className={`text-xs py-0.5 px-3 rounded-full font-mono font-black border transition-all ${
+          <ShoppingBag className="w-4 h-4 sm:w-5 sm:h-5 text-emerald-700 stroke-[2.5] shrink-0" />
+          <span className="font-black text-[11px] sm:text-sm truncate">پیگیری سفارشات</span>
+          <span className={`text-[10px] sm:text-xs py-0.5 px-2 sm:px-3 rounded-full font-mono font-black border transition-all shrink-0 ${
             activeTab === 'TRACKING' ? 'bg-emerald-100 text-emerald-950 border-emerald-300' : 'bg-slate-200 text-slate-900 border-slate-300'
           }`}>
             {agentOrders.length}
@@ -1079,15 +1079,15 @@ function OrderWorkspace({
               setIsCreateModalOpen(false);
               setActiveTab('STATEMENT');
             }}
-            className={`flex-1 py-3 px-4 rounded-xl text-xs sm:text-sm flex items-center justify-center gap-2 transition-all cursor-pointer ${
+            className={`flex-1 min-w-[130px] sm:min-w-0 py-3 px-2 sm:px-4 rounded-xl text-xs sm:text-sm flex items-center justify-center gap-1.5 sm:gap-2 transition-all cursor-pointer ${
               activeTab === 'STATEMENT'
                 ? 'bg-white text-sky-950 shadow-md border-2 border-sky-700 font-black'
                 : 'bg-white text-slate-800 hover:text-slate-950 hover:bg-slate-50 border-2 border-slate-300 font-black'
             }`}
             id="rep-tab-statement"
           >
-            <FileText className="w-5 h-5 text-sky-700 stroke-[2.5]" />
-            <span className="font-black text-sm">صورتحساب</span>
+            <FileText className="w-4 h-4 sm:w-5 sm:h-5 text-sky-700 stroke-[2.5] shrink-0" />
+            <span className="font-black text-[11px] sm:text-sm truncate">صورتحساب</span>
           </button>
         )}
       </div>
