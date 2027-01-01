@@ -1324,14 +1324,25 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
         shippingCompanies,
         permanentDrivers,
         orders,
-        sandboxEnabled: isProductionEnvironment() ? false : globalSandboxEnabled,
-        timestamp: Date.now()
+        sandboxEnabled: isProductionEnvironment() ? false : globalSandboxEnabled
       };
       if (includeSystemSettings) {
         payload.systemSettings = getSystemSettings();
       }
 
-      res.json(payload);
+      // Conditional GET: ETag derived from the exact payload (no volatile timestamp),
+      // so unchanged 10s polls return 304 (~0 bytes) instead of re-sending base64 media (~530KB).
+      // Handled explicitly because clients/undici add Cache-Control: no-cache on revalidation,
+      // which Express's fresh() would otherwise treat as stale.
+      const payloadJson = JSON.stringify(payload);
+      const digest = crypto.createHash("sha256").update(payloadJson).digest("hex");
+      const etag = `"${digest}"`;
+      res.set("ETag", etag);
+      const ifNoneMatch = req.headers["if-none-match"];
+      if (ifNoneMatch && (ifNoneMatch === etag || ifNoneMatch === `W/${etag}` || ifNoneMatch === "*")) {
+        return res.status(304).end();
+      }
+      res.type("application/json").send(payloadJson);
     } catch (err: any) {
       console.error("Error in GET /api/sync/bootstrap:", err);
       return handleServerError(res, err, req.originalUrl || req.url);

@@ -593,6 +593,10 @@ export default function App() {
     return headers;
   };
 
+  // Conditional bootstrap revalidation: avoid re-sending the ~530KB base64 media payload every 10s
+  const bootstrapEtagRef = React.useRef<string | null>(null);
+  const bootstrapInFlightRef = React.useRef<Promise<boolean> | null>(null);
+
   // Load data from production Express API with high-speed unified bootstrap & fallback
   const refreshAllData = async (bypassCache: boolean = true) => {
     // Only query protected data if a user session exists
@@ -600,27 +604,49 @@ export default function App() {
     if (!currentUser && !token) {
       return;
     }
-
-    try {
-      const bootstrapUrl = bypassCache ? `/api/sync/bootstrap?_t=${Date.now()}` : '/api/sync/bootstrap';
-      const res = await fetch(bootstrapUrl, { headers: getAuthHeaders() });
-      if (res.ok) {
-        const data = await res.json();
-        if (data && Array.isArray(data.products)) {
-          setProducts(data.products);
-          setAgents(data.agents || []);
-          setShippingCompanies(data.shippingCompanies || []);
-          setPermanentDrivers(data.permanentDrivers || []);
-          setOrders(data.orders || []);
-          if (typeof data.sandboxEnabled === 'boolean') {
-            setSandboxEnabled(isProduction ? false : data.sandboxEnabled);
-          }
-          return;
-        }
-      }
-    } catch (bootstrapErr) {
-      console.warn("[API] Bootstrap endpoint unavailable, falling back to individual calls:", bootstrapErr);
+    // Coalesce duplicate triggers (login effect + explicit refresh, overlapping polls)
+    if (bootstrapInFlightRef.current) {
+      await bootstrapInFlightRef.current;
+      return;
     }
+
+    const sync = (async (): Promise<boolean> => {
+      try {
+        const headers = getAuthHeaders();
+        if (bootstrapEtagRef.current) {
+          headers['If-None-Match'] = bootstrapEtagRef.current;
+        }
+        const res = await fetch('/api/sync/bootstrap', { headers });
+        if (res.status === 304) return true;
+        if (res.status === 401) bootstrapEtagRef.current = null;
+        if (res.ok) {
+          const data = await res.json();
+          if (data && Array.isArray(data.products)) {
+            bootstrapEtagRef.current = res.headers.get('ETag') || null;
+            setProducts(data.products);
+            setAgents(data.agents || []);
+            setShippingCompanies(data.shippingCompanies || []);
+            setPermanentDrivers(data.permanentDrivers || []);
+            setOrders(data.orders || []);
+            if (typeof data.sandboxEnabled === 'boolean') {
+              setSandboxEnabled(isProduction ? false : data.sandboxEnabled);
+            }
+            return true;
+          }
+        }
+      } catch (bootstrapErr) {
+        console.warn("[API] Bootstrap endpoint unavailable, falling back to individual calls:", bootstrapErr);
+      }
+      return false;
+    })();
+    bootstrapInFlightRef.current = sync;
+    let bootstrapOk = false;
+    try {
+      bootstrapOk = await sync;
+    } finally {
+      bootstrapInFlightRef.current = null;
+    }
+    if (bootstrapOk) return;
 
     const fetchWithFallback = async (url: string, setter: (data: any) => void) => {
       try {
@@ -1571,6 +1597,7 @@ export default function App() {
 
   const handleLogout = () => {
     // Immediately clear user session & state for 0ms instant UI reaction
+    bootstrapEtagRef.current = null;
     localStorage.removeItem('tabarestan_user');
     localStorage.removeItem('tabarestan_token');
     setCurrentUser(null);
