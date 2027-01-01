@@ -1584,7 +1584,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       const safeAlias = sanitizeString(req.body.alias, { maxLength: 150, fieldName: "نام مستعار" });
       const effectiveAlias = safeAlias || safeFullName;
       const safeAddress = sanitizeString(req.body.address, { maxLength: 1000, fieldName: "آدرس" });
-      const safeArea = sanitizeString(req.body.area, { maxLength: 100, fieldName: "منطقه" });
+      const safeArea = sanitizeString(req.body.area, { maxLength: 1000, fieldName: "منطقه" });
       const safeCompanyName = sanitizeString(req.body.companyName, { maxLength: 150, fieldName: "نام شرکت" });
       const safeRegistrationNumber = sanitizeString(req.body.registrationNumber, { maxLength: 50, fieldName: "شماره ثبت" });
       const safeEconomicCode = sanitizeString(req.body.economicCode, { maxLength: 50, fieldName: "کد اقتصادی" });
@@ -1597,7 +1597,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       const safeIsExportAgent = req.body.isExportAgent === true ? 1 : 0;
       
       const territories = req.body.territories;
-      const territoriesStr = territories ? (typeof territories === 'string' ? sanitizeString(territories, { maxLength: 2000 }) : JSON.stringify(territories)) : null;
+      const territoriesStr = territories ? (typeof territories === 'string' ? sanitizeString(territories, { maxLength: 10000 }) : JSON.stringify(territories)) : null;
 
       await db.query(
         "INSERT INTO agents (id, fullName, alias, agentCode, phoneNumber, address, area, territories, isExportAgent, isEnabled, personType, companyName, registrationNumber, economicCode, nationalId, nationalCode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
@@ -1712,7 +1712,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       const safePhone = validatePhoneNumber(req.body.phoneNumber, "شماره تماس نماینده");
       const safeAlias = sanitizeString(req.body.alias, { maxLength: 150, fieldName: "نام مستعار" });
       const safeAddress = sanitizeString(req.body.address, { maxLength: 1000, fieldName: "آدرس" });
-      const safeArea = sanitizeString(req.body.area, { maxLength: 100, fieldName: "منطقه" });
+      const safeArea = sanitizeString(req.body.area, { maxLength: 1000, fieldName: "منطقه" });
       const safeCompanyName = sanitizeString(req.body.companyName, { maxLength: 150, fieldName: "نام شرکت" });
       const safeRegistrationNumber = sanitizeString(req.body.registrationNumber, { maxLength: 50, fieldName: "شماره ثبت" });
       const safeEconomicCode = sanitizeString(req.body.economicCode, { maxLength: 50, fieldName: "کد اقتصادی" });
@@ -1729,7 +1729,7 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
       const isEnabled = req.body.isEnabled === true ? 1 : 0;
       
       const territories = req.body.territories;
-      const territoriesStr = territories ? (typeof territories === 'string' ? sanitizeString(territories, { maxLength: 2000 }) : JSON.stringify(territories)) : null;
+      const territoriesStr = territories ? (typeof territories === 'string' ? sanitizeString(territories, { maxLength: 10000 }) : JSON.stringify(territories)) : null;
 
       // Look up the previous agentCode before updating, so the linked app_user is matched
       // by its OLD code even when the agent code itself is being changed.
@@ -1788,19 +1788,40 @@ export async function createExpressApp(options: { skipDatabaseBootstrap?: boolea
     try {
       const id = validateId(req.params.id, "شناسه نمایندگی");
       const db = getDbPool();
-
+      const connection = await db.getConnection();
       try {
-        const [agRows] = await db.query("SELECT agentCode FROM agents WHERE id = ?", [id]) as any[];
-        if (agRows && agRows.length > 0 && agRows[0].agentCode) {
-          await db.query("DELETE FROM app_users WHERE agentCode = ?", [agRows[0].agentCode]);
+        await connection.beginTransaction();
+        const [agRows] = await connection.query("SELECT agentCode FROM agents WHERE id = ?", [id]) as any[];
+        if (!Array.isArray(agRows) || agRows.length === 0) {
+          await connection.rollback();
+          return sendApiError(res, 404, "نمایندگی‌ای با این شناسه یافت نشد.");
         }
-      } catch (uErr) {
-        console.warn("Could not delete user for agent:", uErr);
-      }
-
-      const [deleteAgentResult] = await db.query("DELETE FROM agents WHERE id = ?", [id]) as any[];
-      if (Number((deleteAgentResult as any)?.affectedRows ?? 0) === 0) {
-        return sendApiError(res, 404, "نمایندگی‌ای با این شناسه یافت نشد.");
+        const agentCode = agRows[0].agentCode ? String(agRows[0].agentCode) : "";
+        // agents.agentCode has no FK to orders; refuse deletion while orders still reference it
+        // so historical sales data is never silently orphaned.
+        if (agentCode) {
+          const [orderRows] = await connection.query(
+            "SELECT COUNT(*) AS orderCount FROM orders WHERE agentCode = ?",
+            [agentCode]
+          ) as any[];
+          const orderCount = Number(orderRows?.[0]?.orderCount ?? 0);
+          if (orderCount > 0) {
+            await connection.rollback();
+            return sendApiError(res, 409, `این نمایندگی دارای ${orderCount} سفارش ثبت‌شده است و قابل حذف نیست.`);
+          }
+          await connection.query("DELETE FROM app_users WHERE agentCode = ?", [agentCode]);
+        }
+        const [deleteAgentResult] = await connection.query("DELETE FROM agents WHERE id = ?", [id]) as any[];
+        if (Number((deleteAgentResult as any)?.affectedRows ?? 0) === 0) {
+          await connection.rollback();
+          return sendApiError(res, 404, "نمایندگی‌ای با این شناسه یافت نشد.");
+        }
+        await connection.commit();
+      } catch (txErr) {
+        await connection.rollback();
+        throw txErr;
+      } finally {
+        connection.release();
       }
       
       const redis = getRedisClient();

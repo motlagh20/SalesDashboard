@@ -107,6 +107,7 @@ export function BaseDefinitionsDashboard({
 
   // --- AGENT STATE ---
   const [editingAgent, setEditingAgent] = useState<Agent | null>(null);
+  const [isSavingAgent, setIsSavingAgent] = useState(false);
   const [newAgentAlias, setNewAgentAlias] = useState('');
   const [newAgentCode, setNewAgentCode] = useState('');
   const [newAgentArea, setNewAgentArea] = useState('');
@@ -285,6 +286,7 @@ export function BaseDefinitionsDashboard({
 
   const handleSaveAgent = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingAgent) return;
     if (!editingAgent && !selectedAgentUserId) {
       showToast('خطا: ابتدا باید حساب کاربری نماینده را از لیست انتخاب نمایید (یا از بخش کاربران تعریف کنید).', 'error');
       return;
@@ -324,12 +326,18 @@ export function BaseDefinitionsDashboard({
       isEnabled: editingAgent ? editingAgent.isEnabled : true,
     };
 
-    if (editingAgent) {
-      await onUpdateAgent(payload);
-    } else {
-      await onAddAgent(payload);
+    setIsSavingAgent(true);
+    try {
+      if (editingAgent) {
+        const saved = await onUpdateAgent(payload);
+        if (saved !== false) cancelEditingAgent();
+      } else {
+        const saved = await onAddAgent(payload);
+        if (saved !== false) cancelEditingAgent();
+      }
+    } finally {
+      setIsSavingAgent(false);
     }
-    cancelEditingAgent();
   };
 
   // --- USER STATE ---
@@ -1379,17 +1387,19 @@ export function BaseDefinitionsDashboard({
                   <button
                     type="submit"
                     id="agent-submit-btn"
-                    disabled={!editingAgent && (!selectedAgentUserId || availableRepUsers.length === 0)}
+                    disabled={isSavingAgent || (!editingAgent && (!selectedAgentUserId || availableRepUsers.length === 0))}
                     className={`flex-1 font-bold py-2.5 px-4 rounded-lg text-xs transition-colors flex items-center justify-center gap-1.5 shadow ${
-                      !editingAgent && (!selectedAgentUserId || availableRepUsers.length === 0)
+                      isSavingAgent || (!editingAgent && (!selectedAgentUserId || availableRepUsers.length === 0))
                         ? 'bg-slate-300 text-slate-500 cursor-not-allowed'
                         : 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer'
                     }`}
                   >
                     {editingAgent ? <Edit className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
                     <span>
-                      {editingAgent 
-                        ? 'ذخیره تغییرات نمایندگی' 
+                      {isSavingAgent
+                        ? 'در حال ذخیره...'
+                        : editingAgent
+                        ? 'ذخیره تغییرات نمایندگی'
                         : (!selectedAgentUserId ? 'لطفاً ابتدا حساب کاربری نماینده را انتخاب کنید' : 'افزودن و ثبت مشخصات نمایندگی')}
                     </span>
                   </button>

@@ -1193,16 +1193,9 @@ export default function App() {
   // 3d. Agent Management (Called by Sales Manager)
   const handleCreateAgent = async (newAgent: Agent): Promise<boolean> => {
     try {
-      // Optimistic local state update so new agent is immediately available in UI
-      setAgents(prev => {
-        const exists = prev.some(a => a.id === newAgent.id);
-        if (exists) return prev.map(a => a.id === newAgent.id ? newAgent : a);
-        return [...prev, newAgent];
-      });
-
       const response = await fetch('/api/agents', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(newAgent)
       });
 
@@ -1224,9 +1217,9 @@ export default function App() {
 
   const handleToggleAgentStatus = async (agentId: string) => {
     try {
-      setAgents(prev => prev.map(a => a.id === agentId ? { ...a, isEnabled: !a.isEnabled } : a));
       const response = await fetch(`/api/agents/${agentId}/toggle`, {
-        method: 'PATCH'
+        method: 'PATCH',
+        headers: getAuthHeaders()
       });
 
       if (response.ok) {
@@ -1242,9 +1235,9 @@ export default function App() {
 
   const handleDeleteAgent = async (agentId: string) => {
     try {
-      setAgents(prev => prev.filter(a => a.id !== agentId));
       const response = await fetch(`/api/agents/${agentId}`, {
-        method: 'DELETE'
+        method: 'DELETE',
+        headers: getAuthHeaders()
       });
 
       if (response.ok) {
@@ -1262,12 +1255,9 @@ export default function App() {
 
   const handleUpdateAgent = async (agentData: Agent): Promise<boolean> => {
     try {
-      // Immediate local state update so editing or listing immediately reflects updated territories
-      setAgents(prev => prev.map(a => a.id === agentData.id ? { ...a, ...agentData } : a));
-
       const response = await fetch(`/api/agents/${agentData.id}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(agentData)
       });
       if (response.ok) {
